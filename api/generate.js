@@ -21,6 +21,18 @@
 // hard fail-closed with no KV provisioned would break generation entirely,
 // so enforcement is a config flip the owner makes once KV exists; until then
 // /api/health reports the degraded mode loudly instead of pretending.
+//
+// Per-user restriction (owner order 2026-12-25, "restriction lagani user
+// per"): PRINTILO_FREE_PER_IP_DAY free generations per IP per UTC day
+// (default 5) + PRINTILO_COOLDOWN_SECONDS between admitted generations
+// (default 20 s; a real generation usually takes longer, so legitimate
+// users rarely see it — scripts hammering the endpoint do). IP is the
+// only user identity available to a public theme (see auth note above);
+// shared NAT shares the allowance and IP rotation is bounded by the
+// hourly/global/daily caps. Only a SUCCESSFUL image burns a free try:
+// admission reserves a slot (so parallel requests cannot overshoot),
+// upstream failure releases/refunds it. Cross-instance enforcement needs
+// the durable KV limiter, exactly like the hourly caps.
 "use strict";
 const crypto = require("crypto");
 
@@ -60,8 +72,21 @@ function limits() {
   return {
     perIp: envInt("PRINTILO_RATE_PER_IP_HOUR", 20, 1, 200),
     global: envInt("PRINTILO_RATE_GLOBAL_HOUR", 120, 1, 5000),
+    freePerIpDay: envInt("PRINTILO_FREE_PER_IP_DAY", 5, 1, 100),
+    cooldownSeconds: envInt("PRINTILO_COOLDOWN_SECONDS", 20, 0, 300),
     concurrency: envInt("PRINTILO_MAX_CONCURRENCY", 4, 1, 32),
+    // Monetary hard cap (audit 2026-12-25): PRINTILO_DAILY_BUDGET is now
+    // max upstream ATTEMPTS/day (not requests — one request can try up to
+    // 4 models). Every attempt reserves costPerAttemptPence against
+    // dailySpendCapPence BEFORE the upstream call; reservations are never
+    // refunded (billing on a failed attempt is provider-dependent, so
+    // spend protection assumes the worst). Defaults: 10p reserved per
+    // attempt (conservative reservation, not a quoted Gemini price) and
+    // a GBP 20/day cap -> effective 200 attempts/day. Raise via env only.
     dailyBudget: envInt("PRINTILO_DAILY_BUDGET", 1000, 1, 100000),
+    dailySpendCapPence: envInt("PRINTILO_DAILY_SPEND_CAP_PENCE", 2000, 1, 1000000),
+    costPerAttemptPence: envInt("PRINTILO_COST_PER_ATTEMPT_PENCE", 10, 1, 10000),
+    maxAttemptsPerRequest: envInt("PRINTILO_MAX_ATTEMPTS_PER_REQUEST", 4, 1, 4),
     modelTimeoutMs: envInt("PRINTILO_MODEL_TIMEOUT_MS", 25000, 50, 55000),
     totalTimeoutMs: envInt("PRINTILO_TOTAL_TIMEOUT_MS", 50000, 50, 58000),
   };
@@ -160,6 +185,8 @@ let globalHits = []; // [timestamps]
 let inFlight = 0;
 const inFlightKeys = new Set(); // dedupe: sha256(ip|prompt|style)
 let dailyState = { day: "", count: 0 }; // in-instance daily budget (UTC)
+const ipDaily = new Map(); // ip -> {day, count, reserved} free-per-day
+const ipLastAdmitted = new Map(); // ip -> ms timestamp, for cooldown
 function utcDay() { return new Date().toISOString().slice(0, 10); }
 function secondsToUtcMidnight() {
   const now = new Date();
@@ -168,9 +195,21 @@ function secondsToUtcMidnight() {
 }
 // Peek only; caller increments after rate admission so a rate-limited
 // request does not burn budget.
+function effectiveAttemptCap(lim) {
+  return Math.max(0, Math.min(lim.dailyBudget,
+    Math.floor(lim.dailySpendCapPence / lim.costPerAttemptPence)));
+}
 function dailyBudgetPeek(lim) {
   if (dailyState.day !== utcDay()) dailyState = { day: utcDay(), count: 0 };
-  return dailyState.count >= lim.dailyBudget;
+  return dailyState.count >= effectiveAttemptCap(lim);
+}
+// Reserve ONE upstream attempt (in-instance, synchronous = atomic here).
+// Returns the new daily attempt count, or null if the hard cap is hit.
+function reserveAttemptInstance(lim) {
+  if (dailyState.day !== utcDay()) dailyState = { day: utcDay(), count: 0 };
+  if (dailyState.count >= effectiveAttemptCap(lim)) return null;
+  dailyState.count += 1;
+  return dailyState.count;
 }
 
 function prune(now) {
@@ -181,6 +220,32 @@ function prune(now) {
       if (kept.length) ipHits.set(ip, kept); else ipHits.delete(ip);
     }
   }
+  if (ipDaily.size > 5000) {
+    for (const [ip, e] of ipDaily) {
+      if (e.day !== utcDay() && e.reserved === 0) ipDaily.delete(ip);
+    }
+  }
+  if (ipLastAdmitted.size > 5000) {
+    for (const [ip, t] of ipLastAdmitted) {
+      if (now - t >= WINDOW_MS) ipLastAdmitted.delete(ip);
+    }
+  }
+}
+// Per-user free allowance (in-instance). The entry object is captured by
+// the reservation so a UTC-midnight rollover mid-generation settles the
+// old day's entry, never the new day's.
+function userDailyEntry(ip) {
+  let e = ipDaily.get(ip);
+  if (!e || e.day !== utcDay()) { e = { day: utcDay(), count: 0, reserved: 0 }; ipDaily.set(ip, e); }
+  return e;
+}
+// Seconds until this IP may generate again, or null if not cooling down.
+function cooldownRetry(ip, lim) {
+  if (!lim.cooldownSeconds) return null;
+  const last = ipLastAdmitted.get(ip);
+  if (!last) return null;
+  const remainMs = last + lim.cooldownSeconds * 1000 - Date.now();
+  return remainMs > 0 ? Math.max(1, Math.ceil(remainMs / 1000)) : null;
 }
 // Returns null if admitted (and records the hit), else retry-after seconds.
 function instanceRateCheck(ip, lim) {
@@ -212,38 +277,85 @@ function durableConfig() {
   if (u.protocol !== "https:") return { invalid: true };
   return { url: url.replace(/\/+$/, ""), token };
 }
-// Atomic: per-IP + global hourly + daily budget in one script, full rollback
-// on any exceed. Returns {1, dailyCount} admitted, {0, dailyCount} rate
-// limited, {2, dailyCount} daily budget exhausted.
+// Atomic: cooldown + per-IP/global hourly + daily budget + per-user free
+// daily allowance in one script, full rollback on any exceed (a rejected
+// request burns no counter and sets no cooldown). KEYS: ipHour, globalHour,
+// dailyGlobal, userDay, cooldown. ARGV: perIp, global, windowSec,
+// dailyBudget, dayTtlSec, freePerIpDay, cooldownSec.
+// Returns {code, dailyCount, userDailyCount, cooldownMs}:
+//   1 admitted, 0 hourly rate limited, 2 daily budget exhausted,
+//   3 cooling down, 4 per-user free allowance exhausted.
 const RATE_LUA = [
+  "local ud0 = tonumber(redis.call('GET', KEYS[3]) or '0')",
+  "if tonumber(ARGV[6]) > 0 then",
+  "  local pttl = redis.call('PTTL', KEYS[4])",
+  "  if pttl > 0 then return {3, 0, ud0, pttl} end",
+  "end",
   "local ip = redis.call('INCR', KEYS[1])",
   "if ip == 1 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end",
   "local gl = redis.call('INCR', KEYS[2])",
   "if gl == 1 then redis.call('EXPIRE', KEYS[2], ARGV[3]) end",
-  "local dy = redis.call('INCR', KEYS[3])",
-  "if dy == 1 then redis.call('EXPIRE', KEYS[3], ARGV[5]) end",
-  "if dy > tonumber(ARGV[4]) then",
-  "  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2]); redis.call('DECR', KEYS[3]); return {2, dy - 1} end",
-  "if ip > tonumber(ARGV[1]) or gl > tonumber(ARGV[2]) then",
-  "  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2]); redis.call('DECR', KEYS[3]); return {0, dy - 1} end",
-  "return {1, dy}",
+  "local ud = redis.call('INCR', KEYS[3])",
+  "if ud == 1 then redis.call('EXPIRE', KEYS[3], ARGV[4]) end",
+  "local function rollback()",
+  "  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2])",
+  "  redis.call('DECR', KEYS[3]) end",
+  "if ud > tonumber(ARGV[5]) then rollback(); return {4, 0, ud - 1, 0} end",
+  "if ip > tonumber(ARGV[1]) or gl > tonumber(ARGV[2]) then rollback(); return {0, 0, ud - 1, 0} end",
+  "if tonumber(ARGV[6]) > 0 then redis.call('SET', KEYS[4], '1', 'PX', tonumber(ARGV[6]) * 1000) end",
+  "return {1, 0, ud, 0}",
 ].join("\n");
-// Returns {verdict: "ok"|"limited"|"budget"|"error", dailyCount}.
+// Per-attempt spend reservation (durable): atomically increments the
+// daily attempt counter only while under the effective monetary cap.
+// KEYS[1]=daily attempts, ARGV[1]=cap, ARGV[2]=ttlSec.
+// Returns {1, count} reserved, or {2, count} cap exhausted (no increment).
+const RESERVE_LUA = [
+  "local cur = tonumber(redis.call('GET', KEYS[1]) or '0')",
+  "if cur >= tonumber(ARGV[1]) then return {2, cur} end",
+  "local n = redis.call('INCR', KEYS[1])",
+  "if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end",
+  "return {1, n}",
+].join("\n");
+// Refund one per-user free try after an upstream failure (success-only
+// charging). Guarded so an expired/missing key is never recreated negative.
+const REFUND_LUA = [
+  "local v = tonumber(redis.call('GET', KEYS[1]) or '0')",
+  "if v > 0 then return redis.call('DECR', KEYS[1]) end",
+  "return v",
+].join("\n");
+async function durableRefundUserDay(cfg, userDayKey) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    await fetch(cfg.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.token },
+      body: JSON.stringify(["EVAL", REFUND_LUA, 1, userDayKey]),
+      signal: ctrl.signal,
+    });
+  } catch { console.error("printilo user-day refund failed"); }
+  finally { clearTimeout(timer); }
+}
+// Returns {verdict: "ok"|"limited"|"budget"|"user_daily"|"cooldown"|"error",
+//          dailyCount, userDailyCount, retryAfterSec, userDayKey}.
 async function durableRateCheck(cfg, ip, lim) {
   const bucket = Math.floor(Date.now() / WINDOW_MS);
   const ipHash = crypto.createHash("sha256").update(ip).digest("hex").slice(0, 32);
+  const userDayKey = "printilo:userday:" + ipHash + ":" + utcDay();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 3000);
   try {
     const r = await fetch(cfg.url, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.token },
-      body: JSON.stringify(["EVAL", RATE_LUA, 3,
+      body: JSON.stringify(["EVAL", RATE_LUA, 4,
         "printilo:ip:" + ipHash + ":" + bucket,
         "printilo:global:" + bucket,
-        "printilo:daily:" + utcDay(),
+        userDayKey,
+        "printilo:cooldown:" + ipHash,
         String(lim.perIp), String(lim.global), String(WINDOW_MS / 1000),
-        String(lim.dailyBudget), String(secondsToUtcMidnight() + 3600)]),
+        String(secondsToUtcMidnight() + 3600),
+        String(lim.freePerIpDay), String(lim.cooldownSeconds)]),
       signal: ctrl.signal,
     });
     if (!r.ok) return { verdict: "error" };
@@ -251,9 +363,39 @@ async function durableRateCheck(cfg, ip, lim) {
     if (!data || data.error) return { verdict: "error" };
     const result = Array.isArray(data.result) ? data.result : [data.result, null];
     const dailyCount = Number.isFinite(result[1]) ? result[1] : null;
-    if (result[0] === 1) return { verdict: "ok", dailyCount };
-    if (result[0] === 2) return { verdict: "budget", dailyCount };
-    if (result[0] === 0) return { verdict: "limited", dailyCount };
+    const userDailyCount = Number.isFinite(result[2]) ? result[2] : null;
+    const base = { dailyCount, userDailyCount, userDayKey };
+    if (result[0] === 1) return { verdict: "ok", ...base };
+    if (result[0] === 2) return { verdict: "budget", ...base };
+    if (result[0] === 4) return { verdict: "user_daily", ...base };
+    if (result[0] === 3) {
+      const ms = Number.isFinite(result[3]) ? result[3] : lim.cooldownSeconds * 1000;
+      return { verdict: "cooldown", retryAfterSec: Math.max(1, Math.ceil(ms / 1000)), ...base };
+    }
+    if (result[0] === 0) return { verdict: "limited", ...base };
+    return { verdict: "error" };
+  } catch { return { verdict: "error" }; } finally { clearTimeout(timer); }
+}
+
+// Reserve one upstream attempt against the durable daily counter.
+// {verdict:"ok",count} | {verdict:"budget",count} | {verdict:"error"}.
+async function durableReserveAttempt(cfg, lim) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    const r = await fetch(cfg.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.token },
+      body: JSON.stringify(["EVAL", RESERVE_LUA, 1,
+        "printilo:daily:" + utcDay(),
+        String(effectiveAttemptCap(lim)), String(secondsToUtcMidnight() + 3600)]),
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return { verdict: "error" };
+    const data = await r.json();
+    if (!data || data.error || !Array.isArray(data.result)) return { verdict: "error" };
+    if (data.result[0] === 1) return { verdict: "ok", count: data.result[1] };
+    if (data.result[0] === 2) return { verdict: "budget", count: data.result[1] };
     return { verdict: "error" };
   } catch { return { verdict: "error" }; } finally { clearTimeout(timer); }
 }
@@ -324,6 +466,8 @@ async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Printilo-Session");
+  res.setHeader("Access-Control-Expose-Headers",
+    "Retry-After, X-Printilo-Model, X-Printilo-Free-Limit, X-Printilo-Free-Remaining");
   res.setHeader("Access-Control-Max-Age", "86400");
 
   if (req.method === "OPTIONS") return res.status(204).end();
@@ -395,6 +539,29 @@ async function handler(req, res) {
   // requests cannot all slip past the guard while the durable check runs.
   inFlight += 1;
   inFlightKeys.add(dedupeKey);
+  // Per-user free-try reservation: set on admission, settled (charged)
+  // only when an image is actually returned; released/refunded in the
+  // finally below on every failure path, so upstream quota/auth errors
+  // never burn a customer's free designs.
+  let userReservation = null; // {entry} in-instance | {cfg, userDayKey} durable
+  let userDailyUsed = null; // charged count incl. this request, when known
+  const freeHeaders = remaining => {
+    res.setHeader("X-Printilo-Free-Limit", String(lim.freePerIpDay));
+    if (remaining !== null && remaining !== undefined) {
+      res.setHeader("X-Printilo-Free-Remaining", String(Math.max(0, remaining)));
+    }
+  };
+  const userDailyFail = () => {
+    freeHeaders(0);
+    res.setHeader("Retry-After", String(secondsToUtcMidnight()));
+    return fail(res, 429, "user_daily_limit",
+      "You've used today's " + lim.freePerIpDay + " free AI designs — please come back tomorrow, or upload your own artwork to continue.");
+  };
+  const cooldownFail = retryAfterSec => {
+    res.setHeader("Retry-After", String(retryAfterSec));
+    return fail(res, 429, "cooldown",
+      "Please wait a few seconds before creating another design.");
+  };
   try {
   // Rate limits + daily budget. Durable (shared) when KV configured, else
   // in-instance. PRINTILO_REQUIRE_DURABLE_LIMITER=1 fails closed (503, loud
@@ -411,21 +578,27 @@ async function handler(req, res) {
   }
   let dailyCount = null;
   if (durable) {
-    const { verdict, dailyCount: dc } = await durableRateCheck(durable, ip, lim);
-    dailyCount = dc;
-    if (verdict === "error") { // configured but unreachable: fail closed
+    const check = await durableRateCheck(durable, ip, lim);
+    dailyCount = check.dailyCount;
+    userDailyUsed = check.userDailyCount;
+    if (check.verdict === "error") { // configured but unreachable: fail closed
       await alert("durable_limiter_unavailable");
       return fail(res, 503, "durable_limiter_unavailable", "AI studio is being upgraded — please try again shortly.");
     }
-    if (verdict === "budget") {
+    if (check.verdict === "cooldown") return cooldownFail(check.retryAfterSec);
+    if (check.verdict === "user_daily") return userDailyFail();
+    if (check.verdict === "budget") {
       await alert("daily_budget_exhausted", { dailyBudget: lim.dailyBudget });
       res.setHeader("Retry-After", String(secondsToUtcMidnight()));
       return fail(res, 503, "daily_budget_exhausted", "The AI studio has reached today's limit — please try again tomorrow.");
     }
-    if (verdict === "limited") {
+    if (check.verdict === "limited") {
       res.setHeader("Retry-After", "3600");
       return fail(res, 429, "rate_limited", "Too many designs this hour — please try again later.");
     }
+    // Admitted durably: the free try is charged in Redis now and refunded
+    // by the finally below unless an image is returned.
+    userReservation = { cfg: durable, userDayKey: check.userDayKey };
     // Instance caps still apply as a second, local layer.
     const retry = instanceRateCheck(ip, lim);
     if (retry !== null) {
@@ -433,6 +606,14 @@ async function handler(req, res) {
       return fail(res, 429, "rate_limited", "Too many designs this hour — please try again later.");
     }
   } else {
+    // Per-user restriction first (shortest/most actionable wait wins);
+    // peeks only — a rejected request burns no counter and sets no
+    // cooldown. Checks and the reservation below are synchronous (no
+    // await between), so parallel requests cannot slip past together.
+    const cooling = cooldownRetry(ip, lim);
+    if (cooling !== null) return cooldownFail(cooling);
+    const entry = userDailyEntry(ip);
+    if (entry.count + entry.reserved >= lim.freePerIpDay) return userDailyFail();
     if (dailyBudgetPeek(lim)) {
       await alert("daily_budget_exhausted", { dailyBudget: lim.dailyBudget });
       res.setHeader("Retry-After", String(secondsToUtcMidnight()));
@@ -443,12 +624,13 @@ async function handler(req, res) {
       res.setHeader("Retry-After", String(retry));
       return fail(res, 429, "rate_limited", "Too many designs this hour — please try again later.");
     }
-    dailyState.count += 1;
-    dailyCount = dailyState.count;
+    dailyCount = dailyState.count; // attempts reserved per model below
+    entry.reserved += 1;
+    ipLastAdmitted.set(ip, Date.now());
+    userReservation = { entry };
+    userDailyUsed = entry.count + entry.reserved;
   }
-  if (dailyCount !== null && dailyCount >= Math.ceil(lim.dailyBudget * 0.8)) {
-    await alert("daily_budget_80pct", { dailyCount, dailyBudget: lim.dailyBudget });
-  }
+  const attemptCap = effectiveAttemptCap(lim);
 
   const full = "Create print-ready artwork of exactly this: " + prompt +
     ". Follow every detail, colour, count and any exact text in the description precisely — do not add, remove or change anything." +
@@ -461,9 +643,26 @@ async function handler(req, res) {
   let quotaRetryAfter = 600;
   let upstreamAuthError = false;
   let upstreamRejected = false;
-    for (const model of MODELS) {
+    let budgetExhausted = false;
+    let limiterError = false;
+    for (const model of MODELS.slice(0, lim.maxAttemptsPerRequest)) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
+      // HARD CAP: reserve this attempt's spend BEFORE calling upstream.
+      // Budget=1 means exactly one provider attempt, however it fails.
+      if (durable) {
+        const rsv = await durableReserveAttempt(durable, lim);
+        if (rsv.verdict === "error") { limiterError = true; break; }
+        if (rsv.verdict === "budget") { budgetExhausted = true; break; }
+        dailyCount = rsv.count;
+      } else {
+        const n = reserveAttemptInstance(lim);
+        if (n === null) { budgetExhausted = true; break; }
+        dailyCount = n;
+      }
+      if (dailyCount !== null && attemptCap > 0 && dailyCount >= Math.ceil(attemptCap * 0.8)) {
+        await alert("daily_budget_80pct", { dailyCount, dailyBudget: attemptCap });
+      }
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), Math.min(lim.modelTimeoutMs, remaining));
       try {
@@ -508,8 +707,16 @@ async function handler(req, res) {
         if (!img) continue;
         const mime = String(img.inlineData.mimeType || "image/png").toLowerCase();
         if (!IMAGE_MIMES.has(mime) || img.inlineData.data.length > MAX_IMAGE_B64) continue;
+        // Success: settle the free-try reservation (charged). Clearing
+        // userReservation stops the finally below refunding it.
+        if (userReservation && userReservation.entry) {
+          userReservation.entry.reserved -= 1;
+          userReservation.entry.count += 1;
+        }
+        userReservation = null;
         res.setHeader("Content-Type", mime);
         res.setHeader("X-Printilo-Model", model);
+        freeHeaders(userDailyUsed === null ? null : lim.freePerIpDay - userDailyUsed);
         return res.status(200).send(Buffer.from(img.inlineData.data, "base64"));
       } catch (e) {
         console.error("printilo upstream error", model, e && e.name);
@@ -520,6 +727,15 @@ async function handler(req, res) {
         clearTimeout(timer);
       }
     }
+  if (limiterError) {
+    await alert("durable_limiter_unavailable");
+    return fail(res, 503, "durable_limiter_unavailable", "AI studio is being upgraded — please try again shortly.");
+  }
+  if (budgetExhausted) {
+    await alert("daily_budget_exhausted", { dailyBudget: attemptCap });
+    res.setHeader("Retry-After", String(secondsToUtcMidnight()));
+    return fail(res, 503, "daily_budget_exhausted", "The AI studio has reached today's limit — please try again tomorrow.");
+  }
   if (sawQuota) {
     await alert("upstream_quota_exhausted");
     res.setHeader("Retry-After", String(quotaRetryAfter));
@@ -534,6 +750,15 @@ async function handler(req, res) {
   }
   return fail(res, 502, "upstream_error", "The AI studio could not create that design — please try again.");
   } finally {
+    // Unsettled reservation = no image returned: release/refund the free
+    // try (best-effort for Redis; never masks the original response).
+    if (userReservation) {
+      if (userReservation.entry) userReservation.entry.reserved -= 1;
+      else if (userReservation.cfg) {
+        await durableRefundUserDay(userReservation.cfg, userReservation.userDayKey);
+      }
+      userReservation = null;
+    }
     inFlight -= 1;
     inFlightKeys.delete(dedupeKey);
   }
@@ -543,8 +768,8 @@ module.exports = handler;
 // bodyParser off: handler reads the raw stream itself (see readJsonBody).
 module.exports.config = { maxDuration: 60, api: { bodyParser: false } };
 // Test-only hooks (no behaviour change in production).
-// Non-secret configuration status for /api/health. Booleans/modes only —
-// never values, counts, or key material.
+// Non-secret configuration status for /api/health. Modes + public limit
+// tunables only — never secret values, usage counts, or key material.
 function configStatus() {
   const durable = durableConfig();
   return {
@@ -553,6 +778,16 @@ function configStatus() {
     durableLimiter: durable ? (durable.invalid ? "misconfigured" : "configured") : "not_configured",
     requireDurableLimiter: envFlag("PRINTILO_REQUIRE_DURABLE_LIMITER"),
     dailyBudget: limits().dailyBudget,
+    dailySpendCapPence: limits().dailySpendCapPence,
+    costPerAttemptPence: limits().costPerAttemptPence,
+    effectiveDailyAttemptCap: effectiveAttemptCap(limits()),
+    maxAttemptsPerRequest: limits().maxAttemptsPerRequest,
+    spendReservation: "per_attempt_hard_cap",
+    // Per-user restriction tunables (not secrets): lets the owner verify
+    // the live restriction from /api/health without a generation.
+    freePerIpDay: limits().freePerIpDay,
+    cooldownSeconds: limits().cooldownSeconds,
+    perIpHour: limits().perIp,
     alertWebhook: Boolean(process.env.PRINTILO_ALERT_WEBHOOK_URL),
     sessionProof: sessionMode(),
     aiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.printilo),
@@ -566,6 +801,7 @@ module.exports._test = {
   reset() {
     ipHits.clear(); globalHits = []; inFlight = 0; inFlightKeys.clear();
     dailyState = { day: "", count: 0 }; alertsSent.clear();
+    ipDaily.clear(); ipLastAdmitted.clear();
   },
   state() { return { inFlight, dedupe: inFlightKeys.size, globalHits: globalHits.length, dailyCount: dailyState.count }; },
 };

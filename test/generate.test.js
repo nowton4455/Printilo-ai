@@ -33,9 +33,17 @@ beforeEach(() => {
   delete process.env.PRINTILO_MAX_CONCURRENCY;
   delete process.env.PRINTILO_REQUIRE_DURABLE_LIMITER;
   delete process.env.PRINTILO_DAILY_BUDGET;
+  delete process.env.PRINTILO_DAILY_SPEND_CAP_PENCE;
+  delete process.env.PRINTILO_COST_PER_ATTEMPT_PENCE;
+  delete process.env.PRINTILO_MAX_ATTEMPTS_PER_REQUEST;
   delete process.env.PRINTILO_ALERT_WEBHOOK_URL;
   delete process.env.PRINTILO_SESSION_SECRET;
   delete process.env.PRINTILO_REQUIRE_SESSION_TOKEN;
+  // Legacy tests exercise hourly/budget/concurrency caps with many rapid
+  // same-IP requests, so the per-user restriction (default 5/day + 20 s
+  // cooldown, tested explicitly in A36-A41) is opened up here.
+  process.env.PRINTILO_FREE_PER_IP_DAY = "100";
+  process.env.PRINTILO_COOLDOWN_SECONDS = "0";
 });
 afterEach(() => { delete global.fetch; });
 
@@ -288,7 +296,7 @@ test("A20 durable Upstash limiter: configured+limited -> 429 zero upstream; ok -
   process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";
   process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
   fetchImpl = async (url) => String(url).includes("redis.example")
-    ? { ok: true, status: 200, json: async () => ({ result: 0 }) }
+    ? { ok: true, status: 200, json: async () => ({ result: [0, 0, 1, 0] }) }
     : imageResponse();
   let res = await run(req());
   assert.equal(res.statusCode, 429);
@@ -298,8 +306,8 @@ test("A20 durable Upstash limiter: configured+limited -> 429 zero upstream; ok -
   assert.equal(evalBody[0], "EVAL");
   // now allowed
   handler._test.reset(); calls = [];
-  fetchImpl = async (url) => String(url).includes("redis.example")
-    ? { ok: true, status: 200, json: async () => ({ result: 1 }) }
+  fetchImpl = async (url, opts) => String(url).includes("redis.example")
+    ? { ok: true, status: 200, json: async () => ({ result: JSON.parse(opts.body)[2] === 1 ? [1, 1] : [1, 0, 1, 0] }) }
     : imageResponse();
   res = await run(req());
   assert.equal(res.statusCode, 200);
@@ -425,22 +433,34 @@ test("A29 shared Redis counter survives instance reset (simulated scale-out); bu
   process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";
   process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
   process.env.PRINTILO_DAILY_BUDGET = "2";
-  // Stateful fake Redis honouring the Lua contract: increment ip/global/
-  // daily, rollback + code 2 over budget, code 0 over rate, else {1, daily}.
+  // Stateful fake Redis honouring the Lua contract: cooldown check,
+  // increment ip/global/daily/user-day, rollback + code 2 over budget,
+  // code 4 over free allowance, code 0 over rate, else {1, daily, user}.
   const store = new Map();
   fetchImpl = async (url, opts) => {
     if (!String(url).includes("redis.example")) return imageResponse();
     const body = JSON.parse(opts.body);
     assert.equal(body[0], "EVAL");
-    assert.equal(body[2], 3, "three keys: ip, global, daily");
-    assert.match(body[5], /^printilo:daily:\d{4}-\d{2}-\d{2}$/);
+    if (body[2] === 1 && String(body[3]).startsWith("printilo:daily:")) { // per-attempt reservation
+      const cap = Number(body[4]); const cur = store.get(body[3]) || 0;
+      if (cur >= cap) return { ok: true, status: 200, json: async () => ({ result: [2, cur] }) };
+      store.set(body[3], cur + 1);
+      return { ok: true, status: 200, json: async () => ({ result: [1, cur + 1] }) };
+    }
+    if (body[2] === 1) { // refund user-day
+      const k = body[3]; const v = store.get(k) || 0;
+      if (v > 0) store.set(k, v - 1);
+      return { ok: true, status: 200, json: async () => ({ result: Math.max(0, v - 1) }) };
+    }
+    assert.equal(body[2], 4, "four keys: ip, global, user-day, cooldown");
+    assert.match(body[5], /^printilo:userday:[0-9a-f]{32}:\d{4}-\d{2}-\d{2}$/);
     const keys = body.slice(3, 6);
-    const [perIp, global, , budget] = body.slice(6).map(Number);
+    const [perIp, global, , , freePerDay] = body.slice(7).map(Number);
     const vals = keys.map(k => { const v = (store.get(k) || 0) + 1; store.set(k, v); return v; });
     const rollback = () => keys.forEach(k => store.set(k, store.get(k) - 1));
-    if (vals[2] > budget) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [2, vals[2] - 1] }) }; }
-    if (vals[0] > perIp || vals[1] > global) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [0, vals[2] - 1] }) }; }
-    return { ok: true, status: 200, json: async () => ({ result: [1, vals[2]] }) };
+    if (vals[2] > freePerDay) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [4, 0, vals[2] - 1, 0] }) }; }
+    if (vals[0] > perIp || vals[1] > global) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [0, 0, vals[2] - 1, 0] }) }; }
+    return { ok: true, status: 200, json: async () => ({ result: [1, 0, vals[2], 0] }) };
   };
   let res = await run(req({ body: { prompt: "shared one" } }));
   assert.equal(res.statusCode, 200);
@@ -564,4 +584,187 @@ test("A35 health endpoint: GET modes without secrets, POST -> 405", async () => 
   res = mockRes();
   await health({ method: "POST", headers: {} }, res);
   assert.equal(res.statusCode, 405);
+});
+
+// ---- Per-user restriction (owner order 2026-12-25) ----
+
+test("A36 restriction defaults: 5 free/IP/day + 20s cooldown, visible in health", async () => {
+  delete process.env.PRINTILO_FREE_PER_IP_DAY;
+  delete process.env.PRINTILO_COOLDOWN_SECONDS;
+  const status = handler._test.configStatus();
+  assert.equal(status.freePerIpDay, 5);
+  assert.equal(status.cooldownSeconds, 20);
+  assert.equal(status.perIpHour, 20);
+});
+
+test("A37 per-user daily free cap: cap admitted, next -> 429 user_daily_limit, other IP unaffected", async () => {
+  process.env.PRINTILO_FREE_PER_IP_DAY = "2";
+  let res = await run(req({ body: { prompt: "free design one" } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["x-printilo-free-limit"], "2");
+  assert.equal(res.headers["x-printilo-free-remaining"], "1");
+  res = await run(req({ body: { prompt: "free design two" } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["x-printilo-free-remaining"], "0");
+  res = await run(req({ body: { prompt: "free design three" } }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, "user_daily_limit");
+  assert.match(res.body.error, /2 free AI designs/);
+  assert.ok(Number(res.headers["retry-after"]) >= 60, "retry at UTC midnight");
+  assert.equal(res.headers["x-printilo-free-remaining"], "0");
+  assert.equal(upstream().length, 2, "blocked request never reaches upstream");
+  res = await run(req({ headers: { "x-forwarded-for": "198.51.100.9" }, body: { prompt: "other user design" } }));
+  assert.equal(res.statusCode, 200, "cap is per user/IP, not global");
+});
+
+test("A38 cooldown: immediate retry -> 429 cooldown, no upstream, burns no free try", async () => {
+  process.env.PRINTILO_FREE_PER_IP_DAY = "2";
+  process.env.PRINTILO_COOLDOWN_SECONDS = "1";
+  let res = await run(req({ body: { prompt: "cooldown design one" } }));
+  assert.equal(res.statusCode, 200);
+  res = await run(req({ body: { prompt: "cooldown design two" } }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, "cooldown");
+  assert.ok(Number(res.headers["retry-after"]) >= 1);
+  assert.equal(upstream().length, 1);
+  // different IP is not cooling down
+  res = await run(req({ headers: { "x-forwarded-for": "198.51.100.9" }, body: { prompt: "other user design" } }));
+  assert.equal(res.statusCode, 200);
+  // after the cooldown the same user can use their second free try:
+  // the cooldown rejection did not burn it
+  await new Promise(r => setTimeout(r, 1100));
+  res = await run(req({ body: { prompt: "cooldown design two" } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["x-printilo-free-remaining"], "0");
+});
+
+test("A39 upstream failure does not burn a free try (quota/auth errors refund)", async () => {
+  process.env.PRINTILO_FREE_PER_IP_DAY = "1";
+  fetchImpl = async () => statusResponse(403);
+  let res = await run(req({ body: { prompt: "will fail upstream" } }));
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "upstream_auth_error");
+  fetchImpl = async () => imageResponse();
+  res = await run(req({ body: { prompt: "now it works" } }));
+  assert.equal(res.statusCode, 200, "free try survived the upstream failure");
+  assert.equal(res.headers["x-printilo-free-remaining"], "0");
+  res = await run(req({ body: { prompt: "one too many" } }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, "user_daily_limit");
+});
+
+test("A40 parallel same-IP requests cannot overshoot the free cap (reservation)", async () => {
+  process.env.PRINTILO_FREE_PER_IP_DAY = "1";
+  let release;
+  fetchImpl = () => new Promise(r => { release = () => r(imageResponse()); });
+  const p1 = run(req({ body: { prompt: "parallel design one" } }));
+  await new Promise(r => setImmediate(r));
+  const second = await run(req({ body: { prompt: "parallel design two" } }));
+  assert.equal(second.statusCode, 429);
+  assert.equal(second.body.code, "user_daily_limit");
+  assert.equal(upstream().length, 1);
+  release();
+  assert.equal((await p1).statusCode, 200);
+});
+
+test("A41 durable limiter: user_daily + cooldown verdicts, refund on upstream failure", async () => {
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  process.env.PRINTILO_FREE_PER_IP_DAY = "1";
+  process.env.PRINTILO_COOLDOWN_SECONDS = "20";
+  const store = new Map(); const cooldownUntil = new Map(); const refunds = [];
+  let upstreamFails = false;
+  fetchImpl = async (url, opts) => {
+    if (!String(url).includes("redis.example")) {
+      return upstreamFails ? statusResponse(403) : imageResponse();
+    }
+    const body = JSON.parse(opts.body);
+    if (body[2] === 1 && String(body[3]).startsWith("printilo:daily:")) { // reservation, not refund
+      const cap = Number(body[4]); const cur = store.get(body[3]) || 0;
+      if (cur >= cap) return { ok: true, status: 200, json: async () => ({ result: [2, cur] }) };
+      store.set(body[3], cur + 1);
+      return { ok: true, status: 200, json: async () => ({ result: [1, cur + 1] }) };
+    }
+    if (body[2] === 1) { // refund
+      refunds.push(body[3]);
+      const v = store.get(body[3]) || 0;
+      if (v > 0) store.set(body[3], v - 1);
+      return { ok: true, status: 200, json: async () => ({ result: Math.max(0, v - 1) }) };
+    }
+    const keys = body.slice(3, 6); const cooldownKey = body[6];
+    const [perIp, global, , , freePerDay, cooldownSec] = body.slice(7).map(Number);
+    const leftMs = (cooldownUntil.get(cooldownKey) || 0) - Date.now();
+    if (cooldownSec > 0 && leftMs > 0) {
+      return { ok: true, status: 200, json: async () => ({ result: [3, 0, store.get(keys[2]) || 0, leftMs] }) };
+    }
+    const vals = keys.map(k => { const v = (store.get(k) || 0) + 1; store.set(k, v); return v; });
+    const rollback = () => keys.forEach(k => store.set(k, store.get(k) - 1));
+    if (vals[2] > freePerDay) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [4, 0, vals[2] - 1, 0] }) }; }
+    if (vals[0] > perIp || vals[1] > global) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [0, 0, vals[2] - 1, 0] }) }; }
+    if (cooldownSec > 0) cooldownUntil.set(cooldownKey, Date.now() + cooldownSec * 1000);
+    return { ok: true, status: 200, json: async () => ({ result: [1, 0, vals[2], 0] }) };
+  };
+  // 1st: admitted, upstream fails -> free try refunded in Redis
+  upstreamFails = true;
+  let res = await run(req({ body: { prompt: "durable will fail" } }));
+  assert.equal(res.statusCode, 503);
+  assert.equal(refunds.length, 1, "refund issued for the failed generation");
+  assert.match(refunds[0], /^printilo:userday:/);
+  // immediate retry: cooldown (set on admission) blocks before upstream
+  upstreamFails = false;
+  res = await run(req({ body: { prompt: "durable retry too soon" } }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, "cooldown");
+  assert.ok(Number(res.headers["retry-after"]) >= 1);
+  // clear cooldown (simulate expiry): refunded free try is usable again,
+  // across an instance reset (shared Redis state)
+  cooldownUntil.clear();
+  handler._test.reset();
+  res = await run(req({ body: { prompt: "durable succeeds" } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["x-printilo-free-remaining"], "0");
+  // next day-cap hit: cooldown cleared, free allowance exhausted
+  cooldownUntil.clear();
+  res = await run(req({ body: { prompt: "durable over free cap" } }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.code, "user_daily_limit");
+});
+
+// ---- Monetary hard cap / per-attempt reservation (audit 2026-12-25) ----
+test("A42 budget=1 -> exactly ONE provider attempt even when every model 429s", async () => {
+  process.env.PRINTILO_DAILY_BUDGET = "1";
+  fetchImpl = async () => statusResponse(429);
+  const res = await run(req());
+  assert.equal(upstream().length, 1, "one request must not fan out to 4 attempts under budget 1");
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "daily_budget_exhausted");
+});
+test("A43 spend cap pence binds: 25p cap / 10p per attempt -> 2 attempts max", async () => {
+  process.env.PRINTILO_DAILY_SPEND_CAP_PENCE = "25";
+  process.env.PRINTILO_COST_PER_ATTEMPT_PENCE = "10";
+  fetchImpl = async () => statusResponse(500);
+  const res = await run(req());
+  assert.equal(upstream().length, 2);
+  assert.equal(res.body.code, "daily_budget_exhausted");
+  const st = handler._test.configStatus();
+  assert.equal(st.effectiveDailyAttemptCap, 2);
+  assert.equal(st.dailySpendCapPence, 25);
+  assert.equal(st.spendReservation, "per_attempt_hard_cap");
+});
+test("A44 defaults: GBP20 cap, 10p reservation -> 200 attempts/day effective", async () => {
+  const st = handler._test.configStatus();
+  assert.equal(st.dailySpendCapPence, 2000);
+  assert.equal(st.costPerAttemptPence, 10);
+  assert.equal(st.effectiveDailyAttemptCap, 200);
+  assert.equal(st.maxAttemptsPerRequest, 4);
+});
+test("A45 max attempts per request env caps model fan-out; failed attempts still reserved", async () => {
+  process.env.PRINTILO_MAX_ATTEMPTS_PER_REQUEST = "2";
+  process.env.PRINTILO_DAILY_BUDGET = "3";
+  fetchImpl = async () => statusResponse(500);
+  let res = await run(req({ body: { prompt: "fanout design one" } }));
+  assert.equal(upstream().length, 2);
+  res = await run(req({ body: { prompt: "fanout design two" } }));
+  assert.equal(upstream().length, 3, "third attempt reserved, fourth blocked by hard cap");
+  assert.equal(res.body.code, "daily_budget_exhausted");
 });

@@ -83,3 +83,62 @@ Never commit the key. It lives only in Vercel environment variables.
   never auto-retry 401/403/409/413/415/422/429; 503 only after `Retry-After`.
 - Tests: 35 mocked (`npm test`), incl. shared-counter-across-instances,
   fail-closed, budget, alerts, session modes, no-retry, health.
+
+## Per-user restriction (2026-12-25, owner order)
+
+- **Free allowance:** `PRINTILO_FREE_PER_IP_DAY` (default **5**) successful
+  generations per IP per UTC day. Exhausted → `429 user_daily_limit`,
+  `Retry-After` to UTC midnight, message tells the customer to come back
+  tomorrow or upload their own artwork. IP is the only user identity a
+  public Shopify theme can present (see auth note above): shared NAT
+  shares the allowance; IP rotation stays bounded by the 20/IP/hour,
+  120/hour global and 1000/day budget caps.
+- **Cooldown:** `PRINTILO_COOLDOWN_SECONDS` (default **20**) between
+  admitted generations for the same IP → `429 cooldown` + `Retry-After`.
+  A real generation normally takes longer than the cooldown, so
+  legitimate users rarely see it; scripted hammering does.
+- **Success-only charging:** admission reserves a free try (parallel
+  requests cannot overshoot the cap); only a returned image charges it.
+  Upstream quota/auth/safety failures release (in-instance) or refund
+  (Redis `DECR`, guarded) the try — a broken upstream never eats a
+  customer's free designs. Cooldown/hourly/global counters still count
+  admitted attempts, as before.
+- **Headers:** success and `user_daily_limit` responses carry
+  `X-Printilo-Free-Limit` / `X-Printilo-Free-Remaining` (CORS-exposed)
+  so the theme can show "x free designs left today" without guessing.
+- **Enforcement scope:** shared across instances only when the durable
+  KV limiter is configured (same Lua script, now 5 keys: ip-hour,
+  global-hour, daily budget, user-day, cooldown). Without KV it is
+  per-instance, like the hourly caps — provision KV for a hard cap.
+  `/api/health` reports `freePerIpDay` / `cooldownSeconds` / `perIpHour`
+  so the live restriction is verifiable without spending a generation.
+- Frontend rule addition: never auto-retry `429 user_daily_limit` /
+  `429 cooldown` before `Retry-After`; show the `error` message as-is.
+- Tests: 41 mocked (`npm test`), incl. defaults, cap, cooldown,
+  failure-refund, parallel-reservation and durable verdicts (A36-A41).
+
+## Monetary hard cap (2026-12-25 audit blocker, v1.5.0)
+
+- `PRINTILO_DAILY_BUDGET` now counts upstream **attempts**, not requests.
+  Every model try reserves spend **before** the Gemini call (atomic Redis
+  `RESERVE_LUA` when KV configured; synchronous in-instance counter
+  otherwise) and reservations are **never refunded** — a failed/429 attempt
+  may still be billed, so protection assumes the worst.
+- `PRINTILO_DAILY_SPEND_CAP_PENCE` (default 2000 = GBP 20/day) +
+  `PRINTILO_COST_PER_ATTEMPT_PENCE` (default 10p conservative reservation,
+  not a quoted Gemini price) -> effective cap 200 attempts/day.
+  Budget=1 now means exactly **one** provider attempt (test A42; previously
+  one request fanned out to 4 models).
+- `PRINTILO_MAX_ATTEMPTS_PER_REQUEST` (default 4, clamp 1-4).
+- Exhausted -> `503 daily_budget_exhausted`; durable reserve unreachable ->
+  fail-closed `503 durable_limiter_unavailable`, zero upstream for that try.
+- `/api/health` exposes `dailySpendCapPence`, `costPerAttemptPence`,
+  `effectiveDailyAttemptCap`, `maxAttemptsPerRequest`,
+  `spendReservation:"per_attempt_hard_cap"`.
+- **Still required for a cross-instance hard cap:** provision Upstash/Vercel
+  KV, set the REST env pair, verify health `durableLimiter:"configured"`,
+  then `PRINTILO_REQUIRE_DURABLE_LIMITER=1`. Without KV the cap is
+  per-instance (health says `not_configured` — do not claim otherwise).
+  Session proof likewise stays off until an app-proxy mints tokens and
+  `PRINTILO_REQUIRE_SESSION_TOKEN=1` is flipped.
+- Tests: 45 mocked (`npm test`), A42-A45 cover the hard cap.
