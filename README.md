@@ -43,3 +43,38 @@ Never commit the key. It lives only in Vercel environment variables.
   empty body) and the 8 KB cap covers chunked bodies; `x-real-ip` preferred
   over spoofable `x-forwarded-for` for rate-limit keying; upstream failures
   logged status-only (model + HTTP status, never prompt/key).
+
+## P0 hardening (2026-12-25, A-Z Final QA P0-01/02/03 backend)
+
+- **Daily budget:** `PRINTILO_DAILY_BUDGET` (default 1000/day UTC). Shared
+  atomic counter in Redis when KV is configured (same Lua script as the
+  hourly limiter, full rollback on exceed); in-instance counter otherwise.
+  Exhausted → `503 daily_budget_exhausted` + `Retry-After` to UTC midnight.
+- **Durable limiter fail-closed:** configured-but-unreachable/misconfigured
+  KV → `503`, zero upstream. `PRINTILO_REQUIRE_DURABLE_LIMITER=1` also fails
+  closed (`503 durable_limiter_required`) when KV is absent. **Trade-off:**
+  that flag is OFF by default because no KV store is provisioned yet —
+  turning it on today would break AI generation entirely. Provision KV,
+  verify `/api/health` shows `durableLimiter:"configured"`, then flip it.
+  Until then per-instance caps + daily budget apply and health reports
+  `not_configured` loudly rather than pretending shared limiting is active.
+- **Alerts:** `PRINTILO_ALERT_WEBHOOK_URL` (https) receives deduped JSON
+  events (`daily_budget_80pct`, `daily_budget_exhausted`,
+  `durable_limiter_unavailable`, `upstream_quota_exhausted`,
+  `upstream_auth_error`) — no prompt/IP/key. Fire-and-forget, 2 s timeout.
+- **Session proof (P0-02):** optional HMAC token `X-Printilo-Session`
+  (`v1.<exp>.<nonce>.<sig>`, ≤1 h life) verified against
+  `PRINTILO_SESSION_SECRET`. Secret set → presented tokens validated,
+  absent still allowed (migration). `PRINTILO_REQUIRE_SESSION_TOKEN=1` →
+  missing/invalid `401`, and require-without-secret fails closed `503`.
+  Tokens must be minted server-side (Shopify app proxy); **the secret must
+  never ship in the theme**. Origin allowlist is retained and checked first.
+- **Health:** `GET /api/health` → modes/booleans only, no secrets/counts.
+- **Error semantics (P0-03):** every error JSON is `{error, code}` (additive).
+  Upstream no-retry classes stop after exactly one call: safety `422
+  safety_blocked`, upstream 400/422 `422 upstream_rejected`, 403 `503
+  upstream_auth_error`, 429 `503 upstream_quota` + `Retry-After` (no fallback
+  burn). Only 404/5xx/timeout/network try the fallback model. Frontend must
+  never auto-retry 401/403/409/413/415/422/429; 503 only after `Retry-After`.
+- Tests: 35 mocked (`npm test`), incl. shared-counter-across-instances,
+  fail-closed, budget, alerts, session modes, no-retry, health.

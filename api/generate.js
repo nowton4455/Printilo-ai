@@ -8,10 +8,19 @@
 //   and a pluggable durable (Upstash/Vercel-KV REST) shared rate limit.
 //
 // NOTE on auth: a Shopify theme is public, so it cannot hold a secret token.
-// Origin + rate caps + global budget is the practical control here; true
+// Origin + rate caps + daily budget is the practical control here; true
 // per-customer auth requires a Shopify app proxy / customer-account session.
 // Origin headers can be spoofed by non-browser clients — the caps below bound
 // the blast radius; they do not make this endpoint authenticated.
+// P0 (2026-12-25 A-Z QA): daily budget (shared in Redis when configured,
+// else in-instance), env-gated alert webhook, PRINTILO_REQUIRE_DURABLE_LIMITER
+// fail-closed switch, optional HMAC session proof (PRINTILO_SESSION_SECRET;
+// enforced only with PRINTILO_REQUIRE_SESSION_TOKEN=1, minted server-side by
+// an app proxy — never in the theme), machine-readable error `code`s, and
+// no upstream retry on safety/400/403/422/429. See README for the trade-off:
+// hard fail-closed with no KV provisioned would break generation entirely,
+// so enforcement is a config flip the owner makes once KV exists; until then
+// /api/health reports the degraded mode loudly instead of pretending.
 "use strict";
 const crypto = require("crypto");
 
@@ -41,9 +50,78 @@ function limits() {
     perIp: envInt("PRINTILO_RATE_PER_IP_HOUR", 20, 1, 200),
     global: envInt("PRINTILO_RATE_GLOBAL_HOUR", 120, 1, 5000),
     concurrency: envInt("PRINTILO_MAX_CONCURRENCY", 4, 1, 32),
+    dailyBudget: envInt("PRINTILO_DAILY_BUDGET", 1000, 1, 100000),
     modelTimeoutMs: envInt("PRINTILO_MODEL_TIMEOUT_MS", 25000, 50, 55000),
     totalTimeoutMs: envInt("PRINTILO_TOTAL_TIMEOUT_MS", 50000, 50, 58000),
   };
+}
+
+function envFlag(name) { return /^(1|true|yes)$/i.test(String(process.env[name] || "").trim()); }
+// Every error carries a stable machine-readable code (additive: the human
+// `error` string and HTTP status contract are unchanged for the theme).
+// Frontend rule: never auto-retry 401/403/409/413/415/422/429; 503 only
+// after Retry-After. See README "Error semantics".
+function fail(res, status, code, error) { return res.status(status).json({ error, code }); }
+
+// ---- Alert webhook (env-gated, fire-and-forget) ---------------------------
+// PRINTILO_ALERT_WEBHOOK_URL (https only). Payload carries NO prompt, IP,
+// key or token. Deduped per event per UTC day per instance. Never blocks or
+// fails a customer request: 2 s timeout, errors swallowed (status-only log).
+const alertsSent = new Set();
+async function alert(event, extra) {
+  const url = process.env.PRINTILO_ALERT_WEBHOOK_URL || "";
+  if (!url) return;
+  let u; try { u = new URL(url); } catch { return; }
+  if (u.protocol !== "https:") return;
+  const day = new Date().toISOString().slice(0, 10);
+  const dedupe = event + ":" + day;
+  if (alertsSent.has(dedupe)) return;
+  alertsSent.add(dedupe);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2000);
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ service: "printilo-ai", event, day, ts: new Date().toISOString(), ...(extra || {}) }),
+      signal: ctrl.signal,
+    });
+  } catch { console.error("printilo alert webhook failed", event); }
+  finally { clearTimeout(timer); }
+}
+
+// ---- Signed session proof (P0-02, migration-safe) -------------------------
+// Token: v1.<expUnix>.<nonce>.<base64url HMAC-SHA256(secret, v1.<exp>.<nonce>)>
+// Minted ONLY server-side (Shopify app proxy / backend holding
+// PRINTILO_SESSION_SECRET); the secret must never ship in the theme.
+// Modes: no secret -> off (origin+caps only). Secret set, require flag off ->
+// token optional but validated when presented (migration). Require flag on ->
+// missing/invalid/expired -> 401; require on with NO secret -> 503 fail closed.
+function mintSessionToken(secret, ttlSec) {
+  const exp = Math.floor(Date.now() / 1000) + (ttlSec || 600);
+  const nonce = crypto.randomBytes(12).toString("base64url");
+  const base = "v1." + exp + "." + nonce;
+  const sig = crypto.createHmac("sha256", secret).update(base).digest("base64url");
+  return base + "." + sig;
+}
+function verifySessionToken(token, secret) {
+  if (typeof token !== "string" || token.length > 512) return false;
+  const parts = token.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return false;
+  const exp = parseInt(parts[1], 10);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(exp) || exp <= now || exp > now + 3600) return false; // short-lived only
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(parts[2])) return false;
+  const expected = crypto.createHmac("sha256", secret).update(parts.slice(0, 3).join(".")).digest();
+  let given; try { given = Buffer.from(parts[3], "base64url"); } catch { return false; }
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+function sessionMode() {
+  const secret = process.env.PRINTILO_SESSION_SECRET || "";
+  const required = envFlag("PRINTILO_REQUIRE_SESSION_TOKEN");
+  if (required && !secret) return "misconfigured";
+  if (required) return "required";
+  return secret ? "optional" : "off";
 }
 
 // ---- Origin validation ----------------------------------------------------
@@ -70,6 +148,19 @@ const ipHits = new Map(); // ip -> [timestamps]
 let globalHits = []; // [timestamps]
 let inFlight = 0;
 const inFlightKeys = new Set(); // dedupe: sha256(ip|prompt|style)
+let dailyState = { day: "", count: 0 }; // in-instance daily budget (UTC)
+function utcDay() { return new Date().toISOString().slice(0, 10); }
+function secondsToUtcMidnight() {
+  const now = new Date();
+  const mid = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  return Math.max(60, Math.ceil((mid - now.getTime()) / 1000));
+}
+// Peek only; caller increments after rate admission so a rate-limited
+// request does not burn budget.
+function dailyBudgetPeek(lim) {
+  if (dailyState.day !== utcDay()) dailyState = { day: utcDay(), count: 0 };
+  return dailyState.count >= lim.dailyBudget;
+}
 
 function prune(now) {
   globalHits = globalHits.filter(t => now - t < WINDOW_MS);
@@ -110,16 +201,23 @@ function durableConfig() {
   if (u.protocol !== "https:") return { invalid: true };
   return { url: url.replace(/\/+$/, ""), token };
 }
+// Atomic: per-IP + global hourly + daily budget in one script, full rollback
+// on any exceed. Returns {1, dailyCount} admitted, {0, dailyCount} rate
+// limited, {2, dailyCount} daily budget exhausted.
 const RATE_LUA = [
   "local ip = redis.call('INCR', KEYS[1])",
   "if ip == 1 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end",
   "local gl = redis.call('INCR', KEYS[2])",
   "if gl == 1 then redis.call('EXPIRE', KEYS[2], ARGV[3]) end",
+  "local dy = redis.call('INCR', KEYS[3])",
+  "if dy == 1 then redis.call('EXPIRE', KEYS[3], ARGV[5]) end",
+  "if dy > tonumber(ARGV[4]) then",
+  "  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2]); redis.call('DECR', KEYS[3]); return {2, dy - 1} end",
   "if ip > tonumber(ARGV[1]) or gl > tonumber(ARGV[2]) then",
-  "  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2]); return 0 end",
-  "return 1",
+  "  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2]); redis.call('DECR', KEYS[3]); return {0, dy - 1} end",
+  "return {1, dy}",
 ].join("\n");
-// Returns "ok" | "limited" | "error".
+// Returns {verdict: "ok"|"limited"|"budget"|"error", dailyCount}.
 async function durableRateCheck(cfg, ip, lim) {
   const bucket = Math.floor(Date.now() / WINDOW_MS);
   const ipHash = crypto.createHash("sha256").update(ip).digest("hex").slice(0, 32);
@@ -129,17 +227,24 @@ async function durableRateCheck(cfg, ip, lim) {
     const r = await fetch(cfg.url, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.token },
-      body: JSON.stringify(["EVAL", RATE_LUA, 2,
+      body: JSON.stringify(["EVAL", RATE_LUA, 3,
         "printilo:ip:" + ipHash + ":" + bucket,
         "printilo:global:" + bucket,
-        String(lim.perIp), String(lim.global), String(WINDOW_MS / 1000)]),
+        "printilo:daily:" + utcDay(),
+        String(lim.perIp), String(lim.global), String(WINDOW_MS / 1000),
+        String(lim.dailyBudget), String(secondsToUtcMidnight() + 3600)]),
       signal: ctrl.signal,
     });
-    if (!r.ok) return "error";
+    if (!r.ok) return { verdict: "error" };
     const data = await r.json();
-    if (data && data.error) return "error";
-    return data && data.result === 1 ? "ok" : "limited";
-  } catch { return "error"; } finally { clearTimeout(timer); }
+    if (!data || data.error) return { verdict: "error" };
+    const result = Array.isArray(data.result) ? data.result : [data.result, null];
+    const dailyCount = Number.isFinite(result[1]) ? result[1] : null;
+    if (result[0] === 1) return { verdict: "ok", dailyCount };
+    if (result[0] === 2) return { verdict: "budget", dailyCount };
+    if (result[0] === 0) return { verdict: "limited", dailyCount };
+    return { verdict: "error" };
+  } catch { return { verdict: "error" }; } finally { clearTimeout(timer); }
 }
 
 function clientIp(req) {
@@ -199,49 +304,68 @@ async function handler(req, res) {
   // Method gate first (no upstream, no state touched): GET etc. -> 405.
   if (req.method !== "POST" && req.method !== "OPTIONS") {
     res.setHeader("Allow", "POST, OPTIONS");
-    return res.status(405).json({ error: "POST only" });
+    return fail(res, 405, "method_not_allowed", "POST only");
   }
 
   // Origin gate BEFORE rate-limit state or any upstream call (A10-A12).
   const origin = allowedOrigin(req.headers.origin);
-  if (!origin) return res.status(403).json({ error: "Origin not allowed" });
+  if (!origin) return fail(res, 403, "origin_not_allowed", "Origin not allowed");
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Printilo-Session");
   res.setHeader("Access-Control-Max-Age", "86400");
 
   if (req.method === "OPTIONS") return res.status(204).end();
 
+  // Session proof (P0-02): after origin, before body/upstream. Optional
+  // mode validates a presented token; required mode fails closed.
+  const sMode = sessionMode();
+  if (sMode === "misconfigured") {
+    return fail(res, 503, "session_not_configured", "AI studio is being upgraded — please try again shortly.");
+  }
+  if (sMode === "required" || sMode === "optional") {
+    const token = req.headers["x-printilo-session"];
+    if (token !== undefined && !verifySessionToken(String(token), process.env.PRINTILO_SESSION_SECRET)) {
+      return fail(res, 401, "session_invalid", "Your session has expired — please refresh the page and try again.");
+    }
+    if (sMode === "required" && token === undefined) {
+      return fail(res, 401, "session_required", "Your session has expired — please refresh the page and try again.");
+    }
+  }
+
   // Content-Type + size gates, still before upstream.
   const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
   if (ctype !== "application/json") {
-    return res.status(415).json({ error: "Content-Type must be application/json" });
+    return fail(res, 415, "unsupported_media_type", "Content-Type must be application/json");
   }
   const declared = parseInt(req.headers["content-length"] || "", 10);
   if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    return res.status(413).json({ error: "Request too large" });
+    return fail(res, 413, "payload_too_large", "Request too large");
   }
   const parsed = await readJsonBody(req);
-  if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+  if (parsed.error) {
+    const code = parsed.status === 413 ? "payload_too_large" : "invalid_json";
+    return fail(res, parsed.status, code, parsed.error);
+  }
   const body = parsed.body;
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return res.status(400).json({ error: "Invalid request body" });
+    return fail(res, 400, "invalid_request", "Invalid request body");
   }
   if (body.prompt !== undefined && typeof body.prompt !== "string") {
-    return res.status(400).json({ error: "Please describe your design first." });
+    return fail(res, 400, "invalid_request", "Please describe your design first.");
   }
   if (body.style !== undefined && typeof body.style !== "string") {
-    return res.status(400).json({ error: "Invalid style" });
+    return fail(res, 400, "invalid_request", "Invalid style");
   }
   const clean = s => s.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
   const prompt = clean(body.prompt || "").slice(0, MAX_PROMPT);
   const style = clean(body.style || "").slice(0, MAX_STYLE);
   if (prompt.length < 4) {
-    return res.status(400).json({ error: "Please describe your design first." });
+    return fail(res, 400, "invalid_request", "Please describe your design first.");
   }
 
   const key = process.env.GEMINI_API_KEY || process.env.printilo;
-  if (!key) return res.status(503).json({ error: "AI studio is being upgraded — please try again shortly." });
+  if (!key) return fail(res, 503, "ai_not_configured", "AI studio is being upgraded — please try again shortly.");
 
   const lim = limits();
   const ip = clientIp(req);
@@ -249,11 +373,11 @@ async function handler(req, res) {
   // Concurrency guard + in-flight dedupe (same IP re-submitting same design).
   if (inFlight >= lim.concurrency) {
     res.setHeader("Retry-After", "10");
-    return res.status(429).json({ error: "The AI studio is busy — please try again in a few seconds." });
+    return fail(res, 429, "concurrency_limited", "The AI studio is busy — please try again in a few seconds.");
   }
   const dedupeKey = crypto.createHash("sha256").update(ip + "|" + prompt + "|" + style).digest("hex");
   if (inFlightKeys.has(dedupeKey)) {
-    return res.status(409).json({ error: "That design is already being created — please wait for it to finish." });
+    return fail(res, 409, "duplicate_in_flight", "That design is already being created — please wait for it to finish.");
   }
 
   // Reserve the concurrency/dedupe slot BEFORE any await, so concurrent
@@ -261,32 +385,58 @@ async function handler(req, res) {
   inFlight += 1;
   inFlightKeys.add(dedupeKey);
   try {
-  // Rate limits: durable shared limiter if configured, else in-instance caps.
+  // Rate limits + daily budget. Durable (shared) when KV configured, else
+  // in-instance. PRINTILO_REQUIRE_DURABLE_LIMITER=1 fails closed (503, loud
+  // code) when KV is absent — owner flips it after provisioning KV; leaving
+  // it off keeps generation alive on instance caps (documented trade-off).
   const durable = durableConfig();
   if (durable && durable.invalid) {
-    return res.status(503).json({ error: "AI studio is being upgraded — please try again shortly." });
+    await alert("durable_limiter_misconfigured");
+    return fail(res, 503, "durable_limiter_unavailable", "AI studio is being upgraded — please try again shortly.");
   }
+  if (!durable && envFlag("PRINTILO_REQUIRE_DURABLE_LIMITER")) {
+    await alert("durable_limiter_required_but_absent");
+    return fail(res, 503, "durable_limiter_required", "AI studio is being upgraded — please try again shortly.");
+  }
+  let dailyCount = null;
   if (durable) {
-    const verdict = await durableRateCheck(durable, ip, lim);
+    const { verdict, dailyCount: dc } = await durableRateCheck(durable, ip, lim);
+    dailyCount = dc;
     if (verdict === "error") { // configured but unreachable: fail closed
-      return res.status(503).json({ error: "AI studio is being upgraded — please try again shortly." });
+      await alert("durable_limiter_unavailable");
+      return fail(res, 503, "durable_limiter_unavailable", "AI studio is being upgraded — please try again shortly.");
+    }
+    if (verdict === "budget") {
+      await alert("daily_budget_exhausted", { dailyBudget: lim.dailyBudget });
+      res.setHeader("Retry-After", String(secondsToUtcMidnight()));
+      return fail(res, 503, "daily_budget_exhausted", "The AI studio has reached today's limit — please try again tomorrow.");
     }
     if (verdict === "limited") {
       res.setHeader("Retry-After", "3600");
-      return res.status(429).json({ error: "Too many designs this hour — please try again later." });
+      return fail(res, 429, "rate_limited", "Too many designs this hour — please try again later.");
     }
     // Instance caps still apply as a second, local layer.
     const retry = instanceRateCheck(ip, lim);
     if (retry !== null) {
       res.setHeader("Retry-After", String(retry));
-      return res.status(429).json({ error: "Too many designs this hour — please try again later." });
+      return fail(res, 429, "rate_limited", "Too many designs this hour — please try again later.");
     }
   } else {
+    if (dailyBudgetPeek(lim)) {
+      await alert("daily_budget_exhausted", { dailyBudget: lim.dailyBudget });
+      res.setHeader("Retry-After", String(secondsToUtcMidnight()));
+      return fail(res, 503, "daily_budget_exhausted", "The AI studio has reached today's limit — please try again tomorrow.");
+    }
     const retry = instanceRateCheck(ip, lim);
     if (retry !== null) {
       res.setHeader("Retry-After", String(retry));
-      return res.status(429).json({ error: "Too many designs this hour — please try again later." });
+      return fail(res, 429, "rate_limited", "Too many designs this hour — please try again later.");
     }
+    dailyState.count += 1;
+    dailyCount = dailyState.count;
+  }
+  if (dailyCount !== null && dailyCount >= Math.ceil(lim.dailyBudget * 0.8)) {
+    await alert("daily_budget_80pct", { dailyCount, dailyBudget: lim.dailyBudget });
   }
 
   const full = "Create print-ready artwork of exactly this: " + prompt +
@@ -297,6 +447,9 @@ async function handler(req, res) {
 
   const deadline = Date.now() + lim.totalTimeoutMs;
   let sawQuota = false;
+  let quotaRetryAfter = 600;
+  let upstreamAuthError = false;
+  let upstreamRejected = false;
     for (const model of MODELS) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -319,14 +472,24 @@ async function handler(req, res) {
           // Status-only log (never prompt/key) so quota vs auth vs model
           // failures are diagnosable from Vercel runtime logs.
           console.error("printilo upstream", model, r.status);
-          if (r.status === 429) { sawQuota = true; continue; } // other model may have quota
-          if (r.status === 400 || r.status === 403) break; // request/safety class: no retry
+          // No-retry classes (P0-03): 429 quota, 403 auth/config, 400/422
+          // request/safety rejection are deterministic or budget-burning to
+          // retry — stop immediately with a clear status. Only 404/5xx and
+          // timeout/network fall through to the fallback model.
+          if (r.status === 429) {
+            sawQuota = true;
+            const ra = parseInt(r.headers && r.headers.get ? r.headers.get("retry-after") : "", 10);
+            if (Number.isFinite(ra)) quotaRetryAfter = Math.min(3600, Math.max(60, ra));
+            break;
+          }
+          if (r.status === 403) { upstreamAuthError = true; break; }
+          if (r.status === 400 || r.status === 422) { upstreamRejected = true; break; }
           continue; // 404/5xx: try fallback model
         }
         const data = await r.json().catch(() => null);
         if (isSafetyBlock(data)) {
           // Safety refusal is deterministic for this prompt: never retry.
-          return res.status(422).json({ error: "That design could not be created — please reword your description and try again." });
+          return fail(res, 422, "safety_blocked", "That design could not be created — please reword your description and try again.");
         }
         const parts = (((data && data.candidates || [])[0] || {}).content || {}).parts || [];
         const img = parts.find(p => p.inlineData && typeof p.inlineData.data === "string");
@@ -346,10 +509,18 @@ async function handler(req, res) {
       }
     }
   if (sawQuota) {
-    res.setHeader("Retry-After", "600");
-    return res.status(503).json({ error: "The AI studio is at capacity right now — please try again shortly." });
+    await alert("upstream_quota_exhausted");
+    res.setHeader("Retry-After", String(quotaRetryAfter));
+    return fail(res, 503, "upstream_quota", "The AI studio is at capacity right now — please try again shortly.");
   }
-  return res.status(502).json({ error: "The AI studio could not create that design — please try again." });
+  if (upstreamAuthError) {
+    await alert("upstream_auth_error");
+    return fail(res, 503, "upstream_auth_error", "AI studio is being upgraded — please try again shortly.");
+  }
+  if (upstreamRejected) {
+    return fail(res, 422, "upstream_rejected", "That design could not be created — please reword your description and try again.");
+  }
+  return fail(res, 502, "upstream_error", "The AI studio could not create that design — please try again.");
   } finally {
     inFlight -= 1;
     inFlightKeys.delete(dedupeKey);
@@ -360,8 +531,29 @@ module.exports = handler;
 // bodyParser off: handler reads the raw stream itself (see readJsonBody).
 module.exports.config = { maxDuration: 60, api: { bodyParser: false } };
 // Test-only hooks (no behaviour change in production).
+// Non-secret configuration status for /api/health. Booleans/modes only —
+// never values, counts, or key material.
+function configStatus() {
+  const durable = durableConfig();
+  return {
+    ok: true,
+    service: "printilo-ai",
+    durableLimiter: durable ? (durable.invalid ? "misconfigured" : "configured") : "not_configured",
+    requireDurableLimiter: envFlag("PRINTILO_REQUIRE_DURABLE_LIMITER"),
+    dailyBudget: limits().dailyBudget,
+    alertWebhook: Boolean(process.env.PRINTILO_ALERT_WEBHOOK_URL),
+    sessionProof: sessionMode(),
+    aiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.printilo),
+  };
+}
 module.exports._test = {
   allowedOrigin,
-  reset() { ipHits.clear(); globalHits = []; inFlight = 0; inFlightKeys.clear(); },
-  state() { return { inFlight, dedupe: inFlightKeys.size, globalHits: globalHits.length }; },
+  mintSessionToken,
+  verifySessionToken,
+  configStatus,
+  reset() {
+    ipHits.clear(); globalHits = []; inFlight = 0; inFlightKeys.clear();
+    dailyState = { day: "", count: 0 }; alertsSent.clear();
+  },
+  state() { return { inFlight, dedupe: inFlightKeys.size, globalHits: globalHits.length, dailyCount: dailyState.count }; },
 };

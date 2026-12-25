@@ -31,6 +31,11 @@ beforeEach(() => {
   delete process.env.PRINTILO_MODEL_TIMEOUT_MS; delete process.env.PRINTILO_TOTAL_TIMEOUT_MS;
   delete process.env.PRINTILO_RATE_PER_IP_HOUR; delete process.env.PRINTILO_RATE_GLOBAL_HOUR;
   delete process.env.PRINTILO_MAX_CONCURRENCY;
+  delete process.env.PRINTILO_REQUIRE_DURABLE_LIMITER;
+  delete process.env.PRINTILO_DAILY_BUDGET;
+  delete process.env.PRINTILO_ALERT_WEBHOOK_URL;
+  delete process.env.PRINTILO_SESSION_SECRET;
+  delete process.env.PRINTILO_REQUIRE_SESSION_TOKEN;
 });
 afterEach(() => { delete global.fetch; });
 
@@ -210,7 +215,7 @@ test("A14 safety block -> 422, NO retry on fallback model", async () => {
   assert.equal(upstream().length, 1);
 });
 
-test("A15 fallback: 500 on model 1 -> success on model 2; 400 -> no retry", async () => {
+test("A15 fallback: 500 on model 1 -> success on model 2; 400 -> 422 no retry", async () => {
   let n = 0;
   fetchImpl = async () => (++n === 1 ? statusResponse(500) : imageResponse());
   let res = await run(req());
@@ -220,7 +225,8 @@ test("A15 fallback: 500 on model 1 -> success on model 2; 400 -> no retry", asyn
   handler._test.reset(); calls = [];
   fetchImpl = async () => statusResponse(400);
   res = await run(req());
-  assert.equal(res.statusCode, 502);
+  assert.equal(res.statusCode, 422);
+  assert.equal(res.body.code, "upstream_rejected");
   assert.equal(upstream().length, 1, "400 must not retry");
 });
 
@@ -323,11 +329,13 @@ test("A22 no API key -> 503 zero upstream; owner 'printilo' env var accepted", a
   assert.equal(upstream()[0].opts.headers["x-goog-api-key"], "owner-var-key");
 });
 
-test("A23 upstream quota 429 on both models -> 503 + Retry-After; bad mime -> 502", async () => {
+test("A23 upstream quota 429 -> 503 + Retry-After, NO fallback retry; bad mime -> 502", async () => {
   fetchImpl = async () => statusResponse(429);
   let res = await run(req());
   assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "upstream_quota");
   assert.ok(res.headers["retry-after"]);
+  assert.equal(upstream().length, 1, "429 must not retry on fallback model");
   handler._test.reset(); calls = [];
   fetchImpl = async () => ({
     ok: true, status: 200,
@@ -372,4 +380,179 @@ test("A26 x-real-ip wins over spoofable x-forwarded-for for rate-limit keying", 
   res = await run(req({ headers: { "x-real-ip": "198.51.100.1", "x-forwarded-for": "2.2.2.2" }, body: { prompt: "second design" } }));
   assert.equal(res.statusCode, 429);
   assert.equal(upstream().length, 1);
+});
+
+// ---- P0 2026-12-25: durable/budget/alerts/session/no-retry/health ----
+
+test("A27 require-durable with no KV -> fail closed 503 loud code, zero upstream; OPTIONS still 204", async () => {
+  process.env.PRINTILO_REQUIRE_DURABLE_LIMITER = "1";
+  const res = await run(req());
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "durable_limiter_required");
+  assert.equal(upstream().length, 0);
+  const pre = await run(req({ method: "OPTIONS" }));
+  assert.equal(pre.statusCode, 204);
+  // flag off (default): generation path unaffected by absent KV
+  delete process.env.PRINTILO_REQUIRE_DURABLE_LIMITER;
+  handler._test.reset();
+  const ok = await run(req());
+  assert.equal(ok.statusCode, 200);
+});
+
+test("A28 in-instance daily budget: cap admitted, next -> 503 budget + Retry-After, zero extra upstream", async () => {
+  process.env.PRINTILO_DAILY_BUDGET = "2";
+  for (let i = 0; i < 2; i++) {
+    const res = await run(req({ body: { prompt: "budget design " + i } }));
+    assert.equal(res.statusCode, 200);
+  }
+  const res = await run(req({ body: { prompt: "over budget design" } }));
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "daily_budget_exhausted");
+  assert.ok(Number(res.headers["retry-after"]) >= 60);
+  assert.equal(upstream().length, 2);
+});
+
+test("A29 shared Redis counter survives instance reset (simulated scale-out); budget enforced globally", async () => {
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  process.env.PRINTILO_DAILY_BUDGET = "2";
+  // Stateful fake Redis honouring the Lua contract: increment ip/global/
+  // daily, rollback + code 2 over budget, code 0 over rate, else {1, daily}.
+  const store = new Map();
+  fetchImpl = async (url, opts) => {
+    if (!String(url).includes("redis.example")) return imageResponse();
+    const body = JSON.parse(opts.body);
+    assert.equal(body[0], "EVAL");
+    assert.equal(body[2], 3, "three keys: ip, global, daily");
+    assert.match(body[5], /^printilo:daily:\d{4}-\d{2}-\d{2}$/);
+    const keys = body.slice(3, 6);
+    const [perIp, global, , budget] = body.slice(6).map(Number);
+    const vals = keys.map(k => { const v = (store.get(k) || 0) + 1; store.set(k, v); return v; });
+    const rollback = () => keys.forEach(k => store.set(k, store.get(k) - 1));
+    if (vals[2] > budget) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [2, vals[2] - 1] }) }; }
+    if (vals[0] > perIp || vals[1] > global) { rollback(); return { ok: true, status: 200, json: async () => ({ result: [0, vals[2] - 1] }) }; }
+    return { ok: true, status: 200, json: async () => ({ result: [1, vals[2]] }) };
+  };
+  let res = await run(req({ body: { prompt: "shared one" } }));
+  assert.equal(res.statusCode, 200);
+  handler._test.reset(); // new instance: local state gone, Redis persists
+  res = await run(req({ body: { prompt: "shared two" } }));
+  assert.equal(res.statusCode, 200);
+  handler._test.reset();
+  res = await run(req({ body: { prompt: "shared three over budget" } }));
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "daily_budget_exhausted");
+  assert.equal(upstream().length, 2, "third request never reached upstream");
+});
+
+test("A30 alert webhook: 80% budget fires once, payload has no prompt/key; webhook failure never breaks request", async () => {
+  process.env.PRINTILO_DAILY_BUDGET = "5";
+  process.env.PRINTILO_ALERT_WEBHOOK_URL = "https://alerts.example.invalid/hook";
+  const alerts = [];
+  fetchImpl = async (url, opts) => {
+    if (String(url).includes("alerts.example")) { alerts.push(JSON.parse(opts.body)); return { ok: true, status: 200, json: async () => ({}) }; }
+    return imageResponse();
+  };
+  for (let i = 0; i < 5; i++) {
+    const res = await run(req({ body: { prompt: "alert design " + i } }));
+    assert.equal(res.statusCode, 200);
+  }
+  assert.equal(alerts.length, 1, "deduped per event per day");
+  assert.equal(alerts[0].event, "daily_budget_80pct");
+  assert.equal(alerts[0].dailyBudget, 5);
+  assert.ok(!JSON.stringify(alerts[0]).includes("alert design"), "no prompt in alert");
+  assert.ok(!JSON.stringify(alerts[0]).includes("test-key"), "no key in alert");
+  // failing webhook: request still succeeds
+  handler._test.reset(); calls = [];
+  process.env.PRINTILO_DAILY_BUDGET = "1";
+  fetchImpl = async (url) => {
+    if (String(url).includes("alerts.example")) throw new Error("down");
+    return imageResponse();
+  };
+  const res = await run(req({ body: { prompt: "webhook down design" } }));
+  assert.equal(res.statusCode, 200);
+});
+
+test("A31 session proof optional mode: absent ok, valid ok, invalid/expired -> 401 zero upstream", async () => {
+  process.env.PRINTILO_SESSION_SECRET = "test-session-secret-not-real";
+  let res = await run(req());
+  assert.equal(res.statusCode, 200, "migration: absent token still allowed");
+  const token = handler._test.mintSessionToken("test-session-secret-not-real", 600);
+  res = await run(req({ headers: { "x-printilo-session": token }, body: { prompt: "token design" } }));
+  assert.equal(res.statusCode, 200);
+  const before = upstream().length;
+  res = await run(req({ headers: { "x-printilo-session": token + "x" }, body: { prompt: "bad token design" } }));
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body.code, "session_invalid");
+  const expired = handler._test.mintSessionToken("test-session-secret-not-real", -10);
+  res = await run(req({ headers: { "x-printilo-session": expired }, body: { prompt: "expired design" } }));
+  assert.equal(res.statusCode, 401);
+  const forged = handler._test.mintSessionToken("wrong-secret", 600);
+  res = await run(req({ headers: { "x-printilo-session": forged }, body: { prompt: "forged design" } }));
+  assert.equal(res.statusCode, 401);
+  assert.equal(upstream().length, before, "invalid tokens never reach upstream");
+});
+
+test("A32 session proof required mode: missing -> 401; valid -> 200; require without secret -> 503 fail closed", async () => {
+  process.env.PRINTILO_SESSION_SECRET = "test-session-secret-not-real";
+  process.env.PRINTILO_REQUIRE_SESSION_TOKEN = "1";
+  let res = await run(req());
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body.code, "session_required");
+  assert.equal(upstream().length, 0);
+  const token = handler._test.mintSessionToken("test-session-secret-not-real", 600);
+  res = await run(req({ headers: { "x-printilo-session": token } }));
+  assert.equal(res.statusCode, 200);
+  delete process.env.PRINTILO_SESSION_SECRET;
+  handler._test.reset(); calls = [];
+  res = await run(req());
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "session_not_configured");
+  assert.equal(upstream().length, 0);
+});
+
+test("A33 no-retry semantics: upstream 403 -> 503 auth, 422 -> 422, each exactly 1 upstream call", async () => {
+  fetchImpl = async () => statusResponse(403);
+  let res = await run(req());
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "upstream_auth_error");
+  assert.equal(upstream().length, 1);
+  handler._test.reset(); calls = [];
+  fetchImpl = async () => statusResponse(422);
+  res = await run(req());
+  assert.equal(res.statusCode, 422);
+  assert.equal(res.body.code, "upstream_rejected");
+  assert.equal(upstream().length, 1);
+});
+
+test("A34 error codes present + origin gate still first (403 code, zero upstream even with valid token)", async () => {
+  process.env.PRINTILO_SESSION_SECRET = "test-session-secret-not-real";
+  process.env.PRINTILO_REQUIRE_SESSION_TOKEN = "1";
+  const token = handler._test.mintSessionToken("test-session-secret-not-real", 600);
+  const res = await run(req({ headers: { origin: "https://evil.example.com", "x-printilo-session": token } }));
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.code, "origin_not_allowed");
+  assert.equal(upstream().length, 0);
+});
+
+test("A35 health endpoint: GET modes without secrets, POST -> 405", async () => {
+  const health = require("../api/health.js");
+  let res = mockRes();
+  await health({ method: "GET", headers: {} }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.durableLimiter, "not_configured");
+  assert.equal(res.body.sessionProof, "off");
+  assert.equal(res.body.aiConfigured, true);
+  assert.ok(!JSON.stringify(res.body).includes("test-key"), "no secret values");
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.example.invalid";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  process.env.PRINTILO_REQUIRE_DURABLE_LIMITER = "1";
+  res = mockRes();
+  await health({ method: "GET", headers: {} }, res);
+  assert.equal(res.body.durableLimiter, "configured");
+  assert.equal(res.body.requireDurableLimiter, true);
+  assert.ok(!JSON.stringify(res.body).includes("test-token"));
+  res = mockRes();
+  await health({ method: "POST", headers: {} }, res);
+  assert.equal(res.statusCode, 405);
 });
