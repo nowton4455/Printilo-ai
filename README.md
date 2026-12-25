@@ -73,8 +73,13 @@ Never commit the key. It lives only in Vercel environment variables.
 - **Error semantics (P0-03):** every error JSON is `{error, code}` (additive).
   Upstream no-retry classes stop after exactly one call: safety `422
   safety_blocked`, upstream 400/422 `422 upstream_rejected`, 403 `503
-  upstream_auth_error`, 429 `503 upstream_quota` + `Retry-After` (no fallback
-  burn). Only 404/5xx/timeout/network try the fallback model. Frontend must
+  upstream_auth_error`. Gemini quota is per model, so upstream 429 falls
+  through the bounded model list (nano-banana-2.1 → 3.1-flash-image →
+  3.1-flash-lite-image → 2.5-flash-image, max 4 calls); `503
+  upstream_quota` + `Retry-After` only if every model is exhausted
+  (2026-12-25: production key 429'd instantly on model 1, fallback was
+  never tried under the old no-retry rule). 404/5xx/timeout/network also
+  fall through. Frontend must
   never auto-retry 401/403/409/413/415/422/429; 503 only after `Retry-After`.
 - Tests: 35 mocked (`npm test`), incl. shared-counter-across-instances,
   fail-closed, budget, alerts, session modes, no-retry, health.

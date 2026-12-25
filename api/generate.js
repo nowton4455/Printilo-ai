@@ -24,7 +24,18 @@
 "use strict";
 const crypto = require("crypto");
 
-const MODELS = ["gemini-nano-banana-2.1", "gemini-3.1-flash-image"];
+// Gemini image quota is PER MODEL (and per project tier): a 429 on one
+// model does not mean the next model is exhausted — verified live
+// 2026-12-25, nano-banana-2.1 returned 429 instantly on the production key
+// while the fallback was never tried. So a 429 falls through to the next
+// model, bounded to this fixed list (max 4 upstream calls, each 429 is
+// fast and unbilled); only if every model 429s do we return upstream_quota.
+const MODELS = [
+  "gemini-nano-banana-2.1",
+  "gemini-3.1-flash-image",
+  "gemini-3.1-flash-lite-image",
+  "gemini-2.5-flash-image",
+];
 // Exact hosts only — a wildcard *.myshopify.com would let ANY Shopify store
 // spend this proxy's quota from a browser. si01hj-0k is Printilo's own store.
 const EXACT_HOSTS = new Set([
@@ -472,15 +483,16 @@ async function handler(req, res) {
           // Status-only log (never prompt/key) so quota vs auth vs model
           // failures are diagnosable from Vercel runtime logs.
           console.error("printilo upstream", model, r.status);
-          // No-retry classes (P0-03): 429 quota, 403 auth/config, 400/422
-          // request/safety rejection are deterministic or budget-burning to
-          // retry — stop immediately with a clear status. Only 404/5xx and
-          // timeout/network fall through to the fallback model.
+          // No-retry classes (P0-03): 403 auth/config and 400/422
+          // request/safety rejection are deterministic — stop immediately.
+          // 429 is per-model quota (see MODELS note): record it and try the
+          // next model; upstream_quota only if every model is exhausted.
+          // 404/5xx and timeout/network also fall through.
           if (r.status === 429) {
             sawQuota = true;
             const ra = parseInt(r.headers && r.headers.get ? r.headers.get("retry-after") : "", 10);
             if (Number.isFinite(ra)) quotaRetryAfter = Math.min(3600, Math.max(60, ra));
-            break;
+            continue;
           }
           if (r.status === 403) { upstreamAuthError = true; break; }
           if (r.status === 400 || r.status === 422) { upstreamRejected = true; break; }

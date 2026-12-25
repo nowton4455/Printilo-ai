@@ -179,7 +179,7 @@ test("A12 prompt bounds: too short/non-string/invalid JSON -> 400 zero upstream;
   assert.ok(!sent.includes("z".repeat(100)), "style must be truncated to bound");
 });
 
-test("A13 per-model timeout aborts via AbortController; total deadline bounds both models", async () => {
+test("A13 per-model timeout aborts via AbortController; total deadline bounds all models", async () => {
   process.env.PRINTILO_MODEL_TIMEOUT_MS = "70";
   process.env.PRINTILO_TOTAL_TIMEOUT_MS = "600";
   let aborts = 0;
@@ -190,9 +190,9 @@ test("A13 per-model timeout aborts via AbortController; total deadline bounds bo
   const res = await run(req());
   const elapsed = Date.now() - t0;
   assert.equal(res.statusCode, 502);
-  assert.equal(upstream().length, 2, "both models attempted within deadline");
+  assert.equal(upstream().length, 4, "all models attempted within deadline");
   assert.ok(upstream().every(c => c.opts.signal instanceof AbortSignal));
-  assert.equal(aborts, 2);
+  assert.equal(aborts, 4);
   assert.ok(elapsed < 3000, "timeouts must bound total time, took " + elapsed + "ms");
 });
 
@@ -329,13 +329,22 @@ test("A22 no API key -> 503 zero upstream; owner 'printilo' env var accepted", a
   assert.equal(upstream()[0].opts.headers["x-goog-api-key"], "owner-var-key");
 });
 
-test("A23 upstream quota 429 -> 503 + Retry-After, NO fallback retry; bad mime -> 502", async () => {
+test("A23 upstream quota 429 on every model -> 503 + Retry-After; bad mime -> 502", async () => {
+  // Gemini quota is per model: 429 falls through the bounded model list,
+  // upstream_quota only when all models are exhausted (2026-12-25 fix).
   fetchImpl = async () => statusResponse(429);
   let res = await run(req());
   assert.equal(res.statusCode, 503);
   assert.equal(res.body.code, "upstream_quota");
   assert.ok(res.headers["retry-after"]);
-  assert.equal(upstream().length, 1, "429 must not retry on fallback model");
+  assert.equal(upstream().length, 4, "429 tries each model once, bounded");
+  handler._test.reset(); calls = [];
+  let n = 0;
+  fetchImpl = async () => (++n === 1 ? statusResponse(429) : imageResponse());
+  res = await run(req());
+  assert.equal(res.statusCode, 200, "first model 429, fallback model succeeds");
+  assert.equal(upstream().length, 2);
+  assert.match(res.headers["x-printilo-model"], /flash-image/);
   handler._test.reset(); calls = [];
   fetchImpl = async () => ({
     ok: true, status: 200,
