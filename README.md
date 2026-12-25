@@ -9,7 +9,8 @@ shopprintilo.com with a per-IP rate limit.
 ## Setup (Vercel)
 
 1. Import this repo into Vercel as project `printilo-ai`.
-2. Settings → Environment Variables → add `GEMINI_API_KEY`
+2. Settings → Environment Variables → add `GEMINI_API_KEY` (the owner's existing sensitive
+   `printilo` production variable is also accepted)
    (key from https://aistudio.google.com/apikey) for Production.
 3. Redeploy.
 
@@ -19,7 +20,8 @@ Never commit the key. It lives only in Vercel environment variables.
 
 - Strict origin allowlist enforced BEFORE rate-limit/upstream:
   `https://shopprintilo.com`, `https://www.shopprintilo.com`,
-  `https://<label>.myshopify.com`. Missing/malformed/lookalike origins and
+  `https://si01hj-0k.myshopify.com` (Printilo's own store only — any other
+  `*.myshopify.com` store is rejected; wildcard removed 2026-12-25). Missing/malformed/lookalike origins and
   non-allowed `OPTIONS` get `403` with zero upstream calls.
 - `application/json` only (415), 8 KB body cap (413), prompt ≤500 / style ≤80.
 - Per-model 25 s `AbortController` timeout + 50 s total deadline
@@ -36,3 +38,8 @@ Never commit the key. It lives only in Vercel environment variables.
 - A Shopify theme cannot hold a secret, so there is no client token; origin
   + caps bound abuse. True per-customer auth needs a Shopify app proxy.
 - Tests: `npm test` (mocked fetch, no real generation).
+- 2026-12-25 live-test fixes: raw-stream body reading (`bodyParser: false`)
+  so malformed JSON returns a JSON `400` (Vercel's lazy parser returned an
+  empty body) and the 8 KB cap covers chunked bodies; `x-real-ip` preferred
+  over spoofable `x-forwarded-for` for rate-limit keying; upstream failures
+  logged status-only (model + HTTP status, never prompt/key).

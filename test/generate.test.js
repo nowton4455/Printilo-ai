@@ -71,10 +71,15 @@ test("A02 www.shopprintilo.com allowed", async () => {
   assert.equal(res.statusCode, 200); assert.equal(upstream().length, 1);
 });
 
-test("A03 *.myshopify.com subdomain allowed", async () => {
-  const res = await run(req({ headers: { origin: "https://printilo.myshopify.com" } }));
+test("A03 own myshopify store allowed; any other myshopify store -> 403", async () => {
+  const res = await run(req({ headers: { origin: "https://si01hj-0k.myshopify.com" } }));
   assert.equal(res.statusCode, 200); assert.equal(upstream().length, 1);
-  assert.equal(res.headers["access-control-allow-origin"], "https://printilo.myshopify.com");
+  assert.equal(res.headers["access-control-allow-origin"], "https://si01hj-0k.myshopify.com");
+  for (const origin of ["https://printilo.myshopify.com", "https://other-store.myshopify.com", "https://a.b.myshopify.com"]) {
+    const r2 = await run(req({ headers: { origin } }));
+    assert.equal(r2.statusCode, 403, origin);
+  }
+  assert.equal(upstream().length, 1, "foreign stores must not reach upstream");
 });
 
 test("A04 evil origin -> 403, ZERO upstream, no ACAO", async () => {
@@ -330,4 +335,41 @@ test("A23 upstream quota 429 on both models -> 503 + Retry-After; bad mime -> 50
   });
   res = await run(req());
   assert.equal(res.statusCode, 502);
+});
+
+test("A24 raw stream body: valid JSON 200; malformed -> 400 JSON error; oversize stream -> 413", async () => {
+  const { Readable } = require("node:stream");
+  function streamReq(raw) {
+    const r = Readable.from([Buffer.from(raw)]);
+    r.method = "POST";
+    r.headers = { origin: "https://shopprintilo.com", "content-type": "application/json", "x-forwarded-for": "203.0.113.7" };
+    return r;
+  }
+  let res = await run(streamReq(JSON.stringify({ prompt: "a red fox" })));
+  assert.equal(res.statusCode, 200);
+  res = await run(streamReq("not json{"));
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.error, "Invalid JSON");
+  res = await run(streamReq(JSON.stringify({ prompt: "x".repeat(9000) })));
+  assert.equal(res.statusCode, 413);
+  assert.equal(upstream().length, 1);
+});
+
+test("A25 throwing req.body getter (Vercel lazy parser) -> 400 JSON, no throw, zero upstream", async () => {
+  const r = req();
+  Object.defineProperty(r, "body", { get() { throw new SyntaxError("bad json"); } });
+  const res = await run(r);
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.error, "Invalid JSON");
+  assert.equal(upstream().length, 0);
+});
+
+test("A26 x-real-ip wins over spoofable x-forwarded-for for rate-limit keying", async () => {
+  process.env.PRINTILO_RATE_PER_IP_HOUR = "1";
+  let res = await run(req({ headers: { "x-real-ip": "198.51.100.1", "x-forwarded-for": "1.1.1.1" }, body: { prompt: "first design" } }));
+  assert.equal(res.statusCode, 200);
+  // Same real IP, different forged XFF: still limited.
+  res = await run(req({ headers: { "x-real-ip": "198.51.100.1", "x-forwarded-for": "2.2.2.2" }, body: { prompt: "second design" } }));
+  assert.equal(res.statusCode, 429);
+  assert.equal(upstream().length, 1);
 });

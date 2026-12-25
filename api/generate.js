@@ -16,7 +16,13 @@
 const crypto = require("crypto");
 
 const MODELS = ["gemini-nano-banana-2.1", "gemini-3.1-flash-image"];
-const EXACT_HOSTS = new Set(["shopprintilo.com", "www.shopprintilo.com"]);
+// Exact hosts only — a wildcard *.myshopify.com would let ANY Shopify store
+// spend this proxy's quota from a browser. si01hj-0k is Printilo's own store.
+const EXACT_HOSTS = new Set([
+  "shopprintilo.com",
+  "www.shopprintilo.com",
+  "si01hj-0k.myshopify.com",
+]);
 const MAX_BODY_BYTES = 8192;
 const MAX_PROMPT = 500;
 const MAX_STYLE = 80;
@@ -42,9 +48,9 @@ function limits() {
 
 // ---- Origin validation ----------------------------------------------------
 // Returns the normalized origin string if allowed, else null. Never throws.
-// Allowed: https://shopprintilo.com, https://www.shopprintilo.com,
-//          https://<label>.myshopify.com  (single-or-multi label subdomain,
-//          exact ".myshopify.com" suffix — lookalikes rejected).
+// Allowed (exact hosts only): https://shopprintilo.com,
+//          https://www.shopprintilo.com, https://si01hj-0k.myshopify.com
+//          (Printilo's own store — any other *.myshopify.com is rejected).
 function allowedOrigin(raw) {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 253) return null;
   let u;
@@ -56,15 +62,7 @@ function allowedOrigin(raw) {
   // The header must be exactly the serialized origin (no trailing junk/path).
   if (raw !== u.origin) return null;
   const host = u.hostname.toLowerCase();
-  if (EXACT_HOSTS.has(host)) return u.origin;
-  if (host.endsWith(".myshopify.com")) {
-    const sub = host.slice(0, -".myshopify.com".length);
-    // Each label: alphanumerics/hyphens, not starting/ending with hyphen.
-    if (sub && sub.split(".").every(l => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(l))) {
-      return u.origin;
-    }
-  }
-  return null;
+  return EXACT_HOSTS.has(host) ? u.origin : null;
 }
 
 // ---- In-instance state (best-effort; see durable limiter below) -----------
@@ -145,10 +143,43 @@ async function durableRateCheck(cfg, ip, lim) {
 }
 
 function clientIp(req) {
+  // Prefer x-real-ip: Vercel sets it to the connecting client. The first
+  // x-forwarded-for entry can be client-supplied when proxies append, which
+  // would let one client rotate fake IPs past the per-IP cap.
+  const real = String(req.headers["x-real-ip"] || "").trim();
   const xff = req.headers["x-forwarded-for"];
   const first = (Array.isArray(xff) ? xff[0] : String(xff || "")).split(",")[0].trim();
-  const ip = first || String(req.headers["x-real-ip"] || "").trim() || "unknown";
-  return ip.slice(0, 64);
+  return (real || first || "unknown").slice(0, 64);
+}
+
+// Read + parse the JSON body ourselves (bodyParser disabled below).
+// Vercel's lazy req.body getter THROWS on malformed JSON, which produced an
+// empty-body 400 in production (verified live 2026-12-25); reading the raw
+// stream also makes the 8 KB cap real for chunked bodies with no
+// Content-Length. Returns {body} or {status, error}. Never throws.
+async function readJsonBody(req) {
+  let body;
+  try { body = req.body; } catch { return { status: 400, error: "Invalid JSON" }; }
+  if (body !== undefined && body !== null && typeof body === "object") return { body };
+  if (typeof body === "string" && body.length > 0) {
+    if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) return { status: 413, error: "Request too large" };
+    try { return { body: JSON.parse(body) }; } catch { return { status: 400, error: "Invalid JSON" }; }
+  }
+  if (req && typeof req.on === "function") {
+    const chunks = [];
+    let total = 0;
+    try {
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > MAX_BODY_BYTES) return { status: 413, error: "Request too large" };
+        chunks.push(chunk);
+      }
+    } catch { return { status: 400, error: "Invalid JSON" }; }
+    const raw = Buffer.concat(chunks).toString("utf8");
+    if (!raw) return { status: 400, error: "Invalid request body" };
+    try { return { body: JSON.parse(raw) }; } catch { return { status: 400, error: "Invalid JSON" }; }
+  }
+  return { status: 400, error: "Invalid request body" };
 }
 
 function isSafetyBlock(data) {
@@ -190,15 +221,9 @@ async function handler(req, res) {
   if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
     return res.status(413).json({ error: "Request too large" });
   }
-  let body = req.body;
-  if (typeof body === "string") {
-    if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
-      return res.status(413).json({ error: "Request too large" });
-    }
-    try { body = JSON.parse(body); } catch {
-      return res.status(400).json({ error: "Invalid JSON" });
-    }
-  }
+  const parsed = await readJsonBody(req);
+  if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+  const body = parsed.body;
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return res.status(400).json({ error: "Invalid request body" });
   }
@@ -291,6 +316,9 @@ async function handler(req, res) {
           }
         );
         if (!r.ok) {
+          // Status-only log (never prompt/key) so quota vs auth vs model
+          // failures are diagnosable from Vercel runtime logs.
+          console.error("printilo upstream", model, r.status);
           if (r.status === 429) { sawQuota = true; continue; } // other model may have quota
           if (r.status === 400 || r.status === 403) break; // request/safety class: no retry
           continue; // 404/5xx: try fallback model
@@ -309,6 +337,7 @@ async function handler(req, res) {
         res.setHeader("X-Printilo-Model", model);
         return res.status(200).send(Buffer.from(img.inlineData.data, "base64"));
       } catch (e) {
+        console.error("printilo upstream error", model, e && e.name);
         // Timeout (AbortError) or network error: fall through to next model
         // while total deadline remains; loop head enforces the deadline.
         continue;
@@ -328,7 +357,8 @@ async function handler(req, res) {
 }
 
 module.exports = handler;
-module.exports.config = { maxDuration: 60 };
+// bodyParser off: handler reads the raw stream itself (see readJsonBody).
+module.exports.config = { maxDuration: 60, api: { bodyParser: false } };
 // Test-only hooks (no behaviour change in production).
 module.exports._test = {
   allowedOrigin,
