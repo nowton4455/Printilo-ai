@@ -17,6 +17,9 @@ module.exports = async (req, res) => {
     return res.status(r.status).json(r.body);
   } catch (e) {
     console.error("shopify-order", e.message);
+    // Paid order without a proof mail must never fail silently.
+    require("./generate.js").alert("shopify_order_automation_failed",
+      { dedupe: String(order.name || order.id), order: order.name || null }).catch(() => {});
     return res.status(502).json({ ok: false, error: "automation failed; manual flow" });
   }
 };

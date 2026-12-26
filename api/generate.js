@@ -110,7 +110,9 @@ async function alert(event, extra) {
   let u; try { u = new URL(url); } catch { return; }
   if (u.protocol !== "https:") return;
   const day = new Date().toISOString().slice(0, 10);
-  const dedupe = event + ":" + day;
+  // extra.dedupe (e.g. order name) lets per-order automation alerts through
+  // while identical repeats stay deduped for the day.
+  const dedupe = event + ":" + day + ":" + ((extra && extra.dedupe) || "");
   if (alertsSent.has(dedupe)) return;
   alertsSent.add(dedupe);
   const ctrl = new AbortController();
@@ -819,6 +821,9 @@ async function handler(req, res) {
 }
 
 module.exports = handler;
+// Shared by the webhook endpoints so a failed paid-order automation alerts
+// instead of failing silently (no-op until PRINTILO_ALERT_WEBHOOK_URL set).
+module.exports.alert = alert;
 // bodyParser off: handler reads the raw stream itself (see readJsonBody).
 module.exports.config = { maxDuration: 60, api: { bodyParser: false } };
 // Test-only hooks (no behaviour change in production).

@@ -12,6 +12,8 @@ module.exports = async (req, res) => {
     return res.status(r.status).json(r.body);
   } catch (e) {
     console.error("proof-action", e.message);
+    require("./generate.js").alert("proof_action_failed",
+      { dedupe: String((req.body || {}).order || ""), event: (req.body || {}).event || null }).catch(() => {});
     return res.status(502).json({ ok: false, error: "action failed; manual flow" });
   }
 };
