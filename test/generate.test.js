@@ -26,6 +26,7 @@ beforeEach(() => {
   global.fetch = async (url, opts) => { calls.push({ url: String(url), opts }); return fetchImpl(url, opts); };
   process.env.GEMINI_API_KEY = "test-key-not-real";
   delete process.env.printilo;
+  delete process.env.printilonee;
   delete process.env.UPSTASH_REDIS_REST_URL; delete process.env.UPSTASH_REDIS_REST_TOKEN;
   delete process.env.KV_REST_API_URL; delete process.env.KV_REST_API_TOKEN;
   delete process.env.PRINTILO_MODEL_TIMEOUT_MS; delete process.env.PRINTILO_TOTAL_TIMEOUT_MS;
@@ -335,6 +336,17 @@ test("A22 no API key -> 503 zero upstream; owner 'printilo' env var accepted", a
   res = await run(req());
   assert.equal(res.statusCode, 200);
   assert.equal(upstream()[0].opts.headers["x-goog-api-key"], "owner-var-key");
+});
+
+test("A47 owner 'printilonee' Tier 1 var preferred over stale 'printilo' var", async () => {
+  // 2026-12-25: new billing key was added as printilonee, not replacing
+  // printilo, so production kept using the old quota-dead key.
+  delete process.env.GEMINI_API_KEY;
+  process.env.printilo = "stale-key";
+  process.env.printilonee = "tier1-key";
+  const res = await run(req());
+  assert.equal(res.statusCode, 200);
+  assert.equal(upstream()[0].opts.headers["x-goog-api-key"], "tier1-key");
 });
 
 test("A23 upstream quota 429 on every model -> 503 + Retry-After; bad mime -> 502", async () => {
@@ -767,4 +779,21 @@ test("A45 max attempts per request env caps model fan-out; failed attempts still
   res = await run(req({ body: { prompt: "fanout design two" } }));
   assert.equal(upstream().length, 3, "third attempt reserved, fourth blocked by hard cap");
   assert.equal(res.body.code, "daily_budget_exhausted");
+});
+test("A46 gateway fallback: off by default; on -> one reserved gateway attempt after Gemini quota", async () => {
+  fetchImpl = async (url) => String(url).includes("ai-gateway")
+    ? { ok: true, status: 200, json: async () => ({ data: [{ b64_json: IMG_B64 }] }) }
+    : statusResponse(429);
+  let res = await run(req({ body: { prompt: "gateway off design" } }));
+  assert.equal(res.statusCode, 503);
+  assert.equal(calls.filter(c => c.url.includes("ai-gateway")).length, 0, "gateway never called while flag off");
+  handler._test.reset(); calls = [];
+  process.env.PRINTILO_GATEWAY_FALLBACK = "1";
+  process.env.AI_GATEWAY_API_KEY = "test-gateway-key-not-real";
+  res = await run(req({ body: { prompt: "gateway on design" } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls.filter(c => c.url.includes("ai-gateway")).length, 1);
+  assert.equal(handler._test.state().dailyCount, 5, "4 Gemini attempts + 1 gateway attempt all reserved");
+  delete process.env.PRINTILO_GATEWAY_FALLBACK;
+  delete process.env.AI_GATEWAY_API_KEY;
 });

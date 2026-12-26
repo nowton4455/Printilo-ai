@@ -142,3 +142,32 @@ Never commit the key. It lives only in Vercel environment variables.
   Session proof likewise stays off until an app-proxy mints tokens and
   `PRINTILO_REQUIRE_SESSION_TOKEN=1` is flipped.
 - Tests: 45 mocked (`npm test`), A42-A45 cover the hard cap.
+
+## Webhook automation + idempotency (2026-12-26)
+
+`api/shopify-order.js` (orders/paid, raw-body HMAC) -> Printify proof draft
+-> Resend proof mail (Printify mockup, Yes/No). Sender: Resend,
+`Printilo <proofs@shopprintilo.com>`. Fail-closed: missing
+SHOPIFY_WEBHOOK_SECRET / PRINTIFY_API_TOKEN / RESEND_API_KEY /
+PRINTILO_PROOF_SECRET = 503, manual flow runs. `/api/health` reports each
+wiring boolean under `automation` (never values).
+
+Retry idempotency, four layers (lib/automation.js): (1) order tag
+`printilo-proof-sent` checked in the webhook payload and, when
+SHOPIFY_ADMIN_TOKEN exists, via GraphQL; tagsAdd after a successful mail.
+Yes/No actions likewise tag-guarded (`printilo-in-production` /
+`printilo-cancelled`). (2) Atomic KV claim (same Upstash/Vercel-KV env pair
+as the limiter) before any side effect, released on failure. (3)
+Deterministic Printify draft title/file_name carrying the dedupe key;
+existing draft reused. (4) Resend `Idempotency-Key` (24h) with a
+deterministic token expiry so retries send a byte-identical payload;
+Resend 409 counts as already-sent.
+
+Session minting: `api/session.js` + `lib/session.js` are code-ready but
+unwired — mints X-Printilo-Session tokens only for Shopify app-proxy
+requests with a valid signature (SHOPIFY_APP_PROXY_SECRET +
+PRINTILO_SESSION_SECRET; otherwise 503). Flip
+PRINTILO_REQUIRE_SESSION_TOKEN=1 only after the proxy route + theme fetch
+are live and verified; same order for PRINTILO_REQUIRE_DURABLE_LIMITER=1
+(provision KV pair first, verify `durableLimiter:"configured"` on
+/api/health, then flip, then re-probe).

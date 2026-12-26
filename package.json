@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.5.0",
   "scripts": {
-    "test": "node --test test/generate.test.js"
+    "test": "node --test test/generate.test.js test/proof.test.js test/automation.test.js test/session.test.js"
   },
   "engines": {
     "node": ">=18"

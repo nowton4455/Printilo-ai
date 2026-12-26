@@ -519,7 +519,10 @@ async function handler(req, res) {
     return fail(res, 400, "invalid_request", "Please describe your design first.");
   }
 
-  const key = process.env.GEMINI_API_KEY || process.env.printilo;
+  // Owner added the Tier 1 billing key as a NEW var "printilonee"
+  // (2026-12-25 23:36 UTC) instead of replacing "printilo"; the old
+  // printilo key kept 429ing. Prefer printilonee over the stale var.
+  const key = process.env.GEMINI_API_KEY || process.env.printilonee || process.env.printilo;
   if (!key) return fail(res, 503, "ai_not_configured", "AI studio is being upgraded — please try again shortly.");
 
   const lim = limits();
@@ -727,6 +730,57 @@ async function handler(req, res) {
         clearTimeout(timer);
       }
     }
+  // Optional Vercel AI Gateway fallback (2026-12-25): only when every
+  // Gemini model quota-429s AND owner enables PRINTILO_GATEWAY_FALLBACK=1
+  // (new paid provider - never on by default). Auth: AI_GATEWAY_API_KEY or
+  // the deployment OIDC token header. Same per-attempt spend reservation.
+  if (sawQuota && !budgetExhausted && !limiterError && envFlag("PRINTILO_GATEWAY_FALLBACK")) {
+    const gwToken = process.env.AI_GATEWAY_API_KEY || req.headers["x-vercel-oidc-token"] || process.env.VERCEL_OIDC_TOKEN;
+    const gwModel = process.env.PRINTILO_GATEWAY_MODEL || "bfl/flux-2-pro";
+    if (gwToken && Date.now() < deadline) {
+      let reserved = false;
+      if (durable) {
+        const rsv = await durableReserveAttempt(durable, lim);
+        if (rsv.verdict === "ok") { reserved = true; dailyCount = rsv.count; }
+        else if (rsv.verdict === "budget") budgetExhausted = true;
+        else limiterError = true;
+      } else {
+        const n = reserveAttemptInstance(lim);
+        if (n === null) budgetExhausted = true; else { reserved = true; dailyCount = n; }
+      }
+      if (reserved) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), Math.max(1000, deadline - Date.now()));
+        try {
+          const r = await fetch("https://ai-gateway.vercel.sh/v1/images/generations", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer " + gwToken },
+            body: JSON.stringify({ model: gwModel, prompt: full, n: 1, response_format: "b64_json" }),
+            signal: ctrl.signal,
+          });
+          if (r.ok) {
+            const data = await r.json().catch(() => null);
+            const b64 = data && data.data && data.data[0] && data.data[0].b64_json;
+            if (typeof b64 === "string" && b64.length <= MAX_IMAGE_B64) {
+              if (userReservation && userReservation.entry) {
+                userReservation.entry.reserved -= 1;
+                userReservation.entry.count += 1;
+              }
+              userReservation = null;
+              res.setHeader("Content-Type", "image/png");
+              res.setHeader("X-Printilo-Model", "gateway:" + gwModel);
+              freeHeaders(userDailyUsed === null ? null : lim.freePerIpDay - userDailyUsed);
+              return res.status(200).send(Buffer.from(b64, "base64"));
+            }
+          } else {
+            console.error("printilo gateway upstream", gwModel, r.status);
+          }
+        } catch (e) {
+          console.error("printilo gateway error", gwModel, e && e.name);
+        } finally { clearTimeout(timer); }
+      }
+    }
+  }
   if (limiterError) {
     await alert("durable_limiter_unavailable");
     return fail(res, 503, "durable_limiter_unavailable", "AI studio is being upgraded — please try again shortly.");
@@ -790,7 +844,19 @@ function configStatus() {
     perIpHour: limits().perIp,
     alertWebhook: Boolean(process.env.PRINTILO_ALERT_WEBHOOK_URL),
     sessionProof: sessionMode(),
-    aiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.printilo),
+    // Webhook automation wiring (booleans only, never values): lets the
+    // owner verify each secure-entry step landed, from /api/health alone.
+    automation: {
+      shopifyWebhookSecret: Boolean(process.env.SHOPIFY_WEBHOOK_SECRET),
+      shopifyAdminToken: Boolean(process.env.SHOPIFY_ADMIN_TOKEN),
+      printifyToken: Boolean(process.env.PRINTIFY_API_TOKEN),
+      resendKey: Boolean(process.env.RESEND_API_KEY),
+      proofSecret: Boolean(process.env.PRINTILO_PROOF_SECRET),
+      internalSecret: Boolean(process.env.PRINTILO_INTERNAL_SECRET),
+      idempotency: "order-tag+kv-claim+deterministic-draft+resend-key",
+    },
+    aiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.printilonee || process.env.printilo),
+    gatewayFallback: envFlag("PRINTILO_GATEWAY_FALLBACK"),
   };
 }
 module.exports._test = {
